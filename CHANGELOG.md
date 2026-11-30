@@ -7,6 +7,8 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+## [1.8.3] - 2026-11-30
+
 ### Added
 - **Agents can read your Claude usage.** With Settings, Claude Usage, "Let agents read
   usage" on (off by default), Arbiter writes the 5h, 7d and per-model weekly figures,
