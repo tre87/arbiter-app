@@ -208,6 +208,10 @@ pub struct Settings {
     /// default; only plans that cap Fable separately have the window at all.
     #[serde(default)]
     pub show_fable_usage: bool,
+    /// Write the usage figures to `usage.json` for agents to read (`usage_share`). Off by
+    /// default.
+    #[serde(default)]
+    pub share_usage_with_agents: bool,
     /// Overview popout lists only terminals running Claude (web
     /// `devStore.overviewClaudeOnly`). Off by default — show all terminals.
     #[serde(default)]
@@ -445,6 +449,7 @@ impl Default for Settings {
             hide_usage_bar: false,
             hide_sonnet_usage: true,
             show_fable_usage: false,
+            share_usage_with_agents: false,
             overview_claude_only: false,
             overview_topmost: true,
             overview_usage_footer: true,
@@ -521,7 +526,7 @@ pub fn save(state: &SavedState) {
 /// the previous file whole: a truncated one loads as nothing, and the next save would then
 /// write a fresh layout over everything. Falls back to writing in place if the rename is
 /// refused (something holding the old file open).
-fn write_replacing(path: &std::path::Path, bytes: &[u8]) {
+pub(crate) fn write_replacing(path: &std::path::Path, bytes: &[u8]) {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
@@ -702,6 +707,7 @@ mod tests {
         assert!(s.settings.hide_sonnet_usage);
         assert!(!s.settings.hide_usage_bar);
         assert!(!s.settings.show_fable_usage);
+        assert!(!s.settings.share_usage_with_agents);
         // The file explorer is opt-in, and a save from before it existed has none.
         assert!(!s.settings.show_file_explorer);
         // The agent banner is opt-in, and once on shows only while the agent works.

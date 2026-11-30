@@ -7,6 +7,13 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+### Added
+- **Agents can read your Claude usage.** With Settings, Claude Usage, "Let agents read
+  usage" on (off by default), Arbiter writes the 5h, 7d and per-model weekly figures,
+  Fable's included, to a file each time they refresh. Every terminal has the file's
+  path in `ARBITER_USAGE_FILE`, so a Claude asked how much is left, or told to check
+  before a long job, can read it. Turning the setting off removes the file.
+
 ## [1.8.2] - 2026-11-27
 
 ### Fixed

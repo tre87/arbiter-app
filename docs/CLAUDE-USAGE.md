@@ -22,6 +22,7 @@ here signs out of nothing else.
 | `src/bin/iced_shell.rs`, `usage_section`, `overview_usage`, `usage_stat`, `refresh_btn` | Drawing. |
 | `src/bin/iced_shell.rs`, `Message::UsageUpdated` and its neighbours | State changes. |
 | `src/persist.rs` | Settings and the saved org. |
+| `src/usage_share.rs`, `share_usage` in `iced_shell.rs` | The figures as a file for agents. |
 | `Cargo.toml`, feature `usage-helper` | The webview dependencies. |
 
 ## The shape of it
@@ -258,8 +259,23 @@ In `persist::Settings` (Settings, Claude Usage):
 | `hide_sonnet_usage` | on | Hides the Sonnet weekly meter. |
 | `show_fable_usage` | off | Shows Fable's weekly meter. |
 | `overview_usage_footer` | on | Shows the meters in the overview's footer. |
+| `share_usage_with_agents` | off | Writes the figures to `usage.json` for agents (below). |
 
-`SavedState::usage_org` is the chosen org's uuid. The claude.ai session itself is not
+`SavedState::usage_org` is the chosen org's uuid.
+
+### The figures for agents (`src/usage_share.rs`, 2026-11-30)
+
+An agent cannot see these figures otherwise: Claude Code hands its status line the 5h
+and 7d windows but no per-model one, and nothing reaches the model. With
+`share_usage_with_agents` on, `share_usage` writes `<data dir>/usage.json` each time a
+fetch succeeds: `fetched_at`, `plan`, and each window the plan has as
+`{"used_percentage", "resets_at"}`, the shape and units (epoch seconds) of an entry of
+the status line's `rate_limits`. A failed refresh leaves the file as it was, so
+`fetched_at` says how old the figures are. It is removed on sign-out, on a switch of
+organization until the new one's figures arrive, when the setting goes off, and at
+startup with it off. Every pane's shell has the path as `ARBITER_USAGE_FILE`
+(`Session::build`) whatever the setting, so turning it on reaches shells already open.
+Local panes only: an agent over ssh has no way to the file. The claude.ai session itself is not
 in `session.json`; it is the webview's own data directory.
 
 ## Build

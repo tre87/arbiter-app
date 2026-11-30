@@ -939,6 +939,9 @@ impl Session {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         cmd.env(crate::agent_shim::PANE_ID_ENV, id.to_string());
         cmd.env(TERMINAL_ENV, TERMINAL_NAME);
+        if let Some(p) = crate::usage_share::path() {
+            cmd.env(crate::usage_share::ENV, p);
+        }
         if crate::gpu::BACKEND_ENV_IS_OURS.load(Ordering::Relaxed) {
             cmd.env_remove("WGPU_BACKEND");
         }

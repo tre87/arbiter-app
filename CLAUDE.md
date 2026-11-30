@@ -199,7 +199,9 @@ so once the client's `~/.ssh/config` has `SendEnv LC_TERMINAL` under `Host *` th
 shell can tell it is drawn by Arbiter; nothing else crosses ssh without server-side
 configuration. The user's Claude status line (`~/.claude/scripts/statusline.sh`, a git repo
 synced to the Mac) reads both to emit Nerd Font icons instead of its plain fallback set
-(2026-09-14).
+(2026-09-14). `ARBITER_USAGE_FILE` names the usage figures Arbiter writes for agents when
+Settings, Claude Usage, "Let agents read usage" is on (`usage_share`, see
+`docs/CLAUDE-USAGE.md`); it is set either way, the file exists only while that is on.
 
 ## Remote attach — how a local file reaches the far host
 

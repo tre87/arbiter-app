@@ -666,6 +666,7 @@ enum Message {
     ToggleHideUsageBar(bool),
     ToggleHideSonnetUsage(bool),
     ToggleShowFableUsage(bool),
+    ToggleShareUsage(bool),
     ToggleOverviewClaudeOnly(bool),
     ToggleOverviewTopmost(bool),
     ToggleOverviewUsageFooter(bool),
@@ -2055,16 +2056,23 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             // builds a failure line from `Default`, so every meter arrives as None;
             // keeping the last good ones means a transient error shows yesterday's
             // figures rather than replacing the bars with "Usage unavailable".
-            if data.state != UsageState::Ok && state.usage.state == UsageState::Ok {
+            if data.state == UsageState::Ok {
+                data.fetched_ms = Some(now_ms());
+            } else if state.usage.state == UsageState::Ok {
                 data.five_hour = data.five_hour.or(state.usage.five_hour);
                 data.seven_day = data.seven_day.or(state.usage.seven_day);
                 data.seven_day_opus = data.seven_day_opus.or(state.usage.seven_day_opus);
                 data.seven_day_sonnet = data.seven_day_sonnet.or(state.usage.seven_day_sonnet);
                 data.seven_day_fable = data.seven_day_fable.or(state.usage.seven_day_fable);
+                data.fetched_ms = state.usage.fetched_ms;
                 data.plan = data.plan.take().or_else(|| state.usage.plan.clone());
                 data.org_name = data.org_name.take().or_else(|| state.usage.org_name.clone());
             }
             state.usage = data;
+            // A failed fetch brought nothing new: the file keeps the last good figures.
+            if state.usage.state != UsageState::Error {
+                share_usage(state);
+            }
             state.usage_refresh_started_ms = None;
             // Re-sync the background poll to the new state: normal cadence while Ok,
             // reload-to-recover while Error, quiet otherwise.
@@ -2083,6 +2091,9 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             state.usage_org = Some(uuid.clone());
             state.usage_org_menu = false;
             state.usage.state = UsageState::Pending; // loading until the helper replies
+            // The figures were the other organization's.
+            state.usage.fetched_ms = None;
+            share_usage(state);
             set_usage_poll(state.usage.state);
             usage_helper_cmd(&format!("org:{uuid}"));
             save_session(state);
@@ -2093,6 +2104,7 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             // Land directly on "Sign in" (not "Loading"), so signing out always
             // leaves an actionable state even if the helper isn't running.
             state.usage = UsageData { state: UsageState::NeedsLogin, ..Default::default() };
+            share_usage(state);
             state.usage_started_ms = now_ms();
             set_usage_poll(state.usage.state);
             save_session(state);
@@ -2136,6 +2148,11 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::ToggleShowFableUsage(v) => {
             state.settings.show_fable_usage = v;
+            save_session(state);
+        }
+        Message::ToggleShareUsage(v) => {
+            state.settings.share_usage_with_agents = v;
+            share_usage(state);
             save_session(state);
         }
         Message::ToggleOverviewClaudeOnly(v) => {
@@ -4495,6 +4512,18 @@ fn settings_dialog_view(state: &State) -> Element<'static, Message> {
                 Message::ToggleOverviewUsageFooter,
             ),
             Space::with_height(Length::Fixed(8.0)),
+            settings_section("Agents"),
+            settings_toggle(
+                "Let agents read usage",
+                Some(
+                    "Write these figures to a file each time they refresh, so an agent in a \
+                     terminal can check your limits. Every terminal has the file's path in \
+                     ARBITER_USAGE_FILE. Off removes the file.",
+                ),
+                state.settings.share_usage_with_agents,
+                Message::ToggleShareUsage,
+            ),
+            Space::with_height(Length::Fixed(8.0)),
             settings_section("Config"),
             settings_hint(
                 "Open Claude's config files in your default editor. Changes take effect the next \
@@ -5024,6 +5053,9 @@ struct UsageData {
     /// Fable's weekly cap, where the plan has one. Shown in the titlebar on request
     /// (Settings → "Show Fable usage"); it resets with `seven_day`.
     seven_day_fable: Option<UsagePeriod>,
+    /// When the figures were fetched (`now_ms`). A failed refresh keeps the figures and
+    /// this with them; it is what `usage.json` reports as `fetched_at`.
+    fetched_ms: Option<u64>,
     /// Plan name from the usage API ("Pro" / "Max" / "Free"), shown in Settings.
     plan: Option<String>,
     /// Display name of the org usage is being read from (shown in Settings).
@@ -5088,10 +5120,37 @@ fn parse_usage_line(line: &str) -> Option<UsageData> {
         seven_day_opus: cv(l.seven_day_opus),
         seven_day_sonnet: cv(l.seven_day_sonnet),
         seven_day_fable: cv(l.seven_day_fable),
+        fetched_ms: None,
         plan: l.plan,
         org_name: l.org_name,
         orgs: l.orgs.into_iter().map(|o| OrgInfo { uuid: o.uuid, name: o.name }).collect(),
     })
+}
+
+/// Bring `usage.json` in line with the setting and the figures: written while sharing is
+/// on and there are figures, removed otherwise (no account, another organization being
+/// loaded, sharing off).
+fn share_usage(state: &State) {
+    use arbiter_native::usage_share::{self, Snapshot, Window};
+    let u = &state.usage;
+    let signed_out = matches!(u.state, UsageState::NeedsLogin | UsageState::NeedsOrg);
+    let Some(fetched_ms) = u.fetched_ms.filter(|_| state.settings.share_usage_with_agents && !signed_out)
+    else {
+        usage_share::remove();
+        return;
+    };
+    let w = |p: Option<UsagePeriod>| {
+        p.map(|p| Window { used_percentage: p.utilization, resets_at: p.resets_at_ms.map(|ms| ms / 1000) })
+    };
+    usage_share::write(&Snapshot {
+        fetched_at: (fetched_ms / 1000) as i64,
+        plan: u.plan.clone(),
+        five_hour: w(u.five_hour),
+        seven_day: w(u.seven_day),
+        seven_day_opus: w(u.seven_day_opus),
+        seven_day_sonnet: w(u.seven_day_sonnet),
+        seven_day_fable: w(u.seven_day_fable),
+    });
 }
 
 /// The helper's stdin, so the main app can ask it to raise the sign-in window
@@ -10315,6 +10374,9 @@ fn main() -> iced::Result {
         arbiter_native::agent::set_enabled(a.kind(), settings.agent_enabled(a.kind()));
     }
     arbiter_native::debug::set_enabled(settings.debug_log);
+    if !settings.share_usage_with_agents {
+        arbiter_native::usage_share::remove();
+    }
     #[cfg(windows)]
     choose_graphics_backend(saved.as_ref().map(|s| s.settings.graphics_backend).unwrap_or_default());
     let font = Arc::new(arbiter_native::font::load());
