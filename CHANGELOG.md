@@ -7,6 +7,19 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+### Added
+- **Web access: open a terminal in a browser.** With Settings, Web access switched on
+  (off by default, and only once a password is set), each terminal's header has a share
+  button. A shared terminal opens in a browser on your network at its own link, after
+  the password: the same output, and what you type there is typed into the terminal in
+  Arbiter. A share can be read-only. The connection is HTTPS, with a certificate Arbiter
+  makes (its fingerprint is in Settings to compare with the browser's warning) or your
+  own. The port is open only while something is shared, and shares are not restored
+  after a restart.
+- **Shared terminals are marked.** Violet means shared, magenta means a browser is
+  connected: on the header button, as a dot left of the workspace tab's icon, and in
+  the overview.
+
 ## [1.8.3] - 2026-11-30
 
 ### Added

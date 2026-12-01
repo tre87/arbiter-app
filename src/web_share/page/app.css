@@ -1,0 +1,119 @@
+/* Icons (Private Use Area) come from the font Arbiter bundles; the browser fetches it
+   only when a page shows one. */
+@font-face {
+  font-family: "Arbiter Symbols";
+  src: url("/assets/symbols.ttf") format("truetype");
+  unicode-range: U+E000-F8FF, U+F0000-FFFFD, U+100000-10FFFD;
+}
+
+html, body {
+  height: 100%;
+  margin: 0;
+  background: #121212;
+  color: #cccccc;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+body.terminal {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+#stage {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+/* The scrollbar would lie over the last columns: the grid is fitted to the window to
+   the pixel. The wheel and touch still scroll. */
+.xterm .xterm-viewport {
+  scrollbar-width: none;
+}
+
+.xterm .xterm-viewport::-webkit-scrollbar {
+  display: none;
+}
+
+#badge, #status {
+  position: fixed;
+  right: 10px;
+  padding: 3px 9px;
+  border-radius: 4px;
+  font-size: 12px;
+  background: #252525;
+  border: 1px solid #2c2c2c;
+}
+
+#badge {
+  top: 8px;
+  color: #a78bfa;
+}
+
+#status {
+  bottom: 10px;
+  color: #e5a03c;
+}
+
+body.login {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+body.login form {
+  width: min(320px, calc(100% - 48px));
+  padding: 24px;
+  background: #1c1c1c;
+  border: 1px solid #2c2c2c;
+  border-radius: 8px;
+}
+
+body.login h1 {
+  margin: 0 0 8px;
+  font-size: 18px;
+  color: #e8eaed;
+}
+
+body.login p {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #a0aab8;
+}
+
+body.login input, body.login button {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: 5px;
+  font-size: 14px;
+}
+
+body.login input {
+  margin-bottom: 10px;
+  background: #121212;
+  color: #e8eaed;
+  border: 1px solid #2c2c2c;
+}
+
+body.login input:focus {
+  outline: none;
+  border-color: #3399ff;
+}
+
+body.login button {
+  background: #3399ff;
+  color: #ffffff;
+  border: 0;
+  cursor: pointer;
+}
+
+body.login p.error {
+  min-height: 18px;
+  margin: 12px 0 0;
+  color: #e56b6f;
+}

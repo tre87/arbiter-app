@@ -53,6 +53,12 @@ mod pane_banner;
 mod presize;
 /// The titlebar's workspace tabs: those that fit, then the arrow for the rest.
 mod tab_strip;
+/// Web access in the UI (see docs/WEB-SHARE.md); a do-nothing stand-in without the feature.
+#[cfg(feature = "web-share")]
+mod web_share_ui;
+#[cfg(not(feature = "web-share"))]
+#[path = "web_share_off.rs"]
+mod web_share_ui;
 
 /// Which shell a terminal is running. Windows can switch PowerShell ↔ Git Bash;
 /// other platforms only ever use the default (so the switch button never shows).
@@ -200,6 +206,9 @@ struct State {
     usage_refresh_escalated: bool,
     /// The Wake-on-LAN menu, while open (see `WolMenu`).
     wol_menu: Option<WolMenu>,
+    /// Web access: the share menu and the Settings section's fields (`web_share_ui`).
+    #[cfg_attr(not(feature = "web-share"), allow(dead_code))]
+    web: web_share_ui::Ui,
     /// The Settings "Add a machine" form's fields, and why the last Add was refused
     /// (cleared on the next edit).
     wol_new_name: String,
@@ -567,6 +576,7 @@ enum SettingsTab {
     ClaudeUsage,
     WakeOnLan,
     Notifications,
+    WebAccess,
 }
 
 /// Which default folder the file-attach picker opens in (web Ctrl+Shift+S vs +A).
@@ -842,6 +852,8 @@ enum Message {
     ToggleAgentBanner(bool),
     ToggleBannerHideIdle(bool),
     Banner(banner_preview::Msg),
+    #[cfg_attr(not(feature = "web-share"), allow(dead_code))]
+    Web(web_share_ui::Msg),
     /// Bring every window back onto the primary display (Ctrl+Shift+H).
     ResetWindows,
     /// Raise a notification card, and its sound, as Settings allow; `target` is the
@@ -1755,6 +1767,9 @@ fn dismiss_top_overlay(state: &mut State) -> bool {
     if state.explorer_menu.is_some() { take!(state.explorer_menu) }
     if state.ws_tab_menu.is_some() { take!(state.ws_tab_menu) }
     if state.wol_menu.is_some() { take!(state.wol_menu) }
+    if web_share_ui::dismiss(state) {
+        return true;
+    }
     if state.usage_org_menu { take!(state.usage_org_menu) }
     if state.rename_ws.is_some() { take!(state.rename_ws) }
     if state.rename_confirm.is_some() { take!(state.rename_confirm) }
@@ -1765,6 +1780,56 @@ fn dismiss_top_overlay(state: &mut State) -> bool {
     false
 }
 
+/// One key event's bytes into a pane, with everything Arbiter reads from typing. The
+/// keyboard types into the focused pane through here, and a browser into a shared one
+/// (`web_share_ui`). `bytes` is matched whole, so it must be one key event, not a run.
+fn type_into(ws: &mut Workspace, pane: pane_grid::Pane, bytes: &[u8], name_sessions: bool) {
+    let Some(p) = ws.panes.get_mut(pane) else { return };
+    // Typing returns the view to the live bottom + clears selection.
+    if let Ok(mut t) = p.session.term().lock() {
+        t.scroll_to_bottom();
+        t.clear_selection();
+    }
+    // Enter (CR) submits → real working is imminent, so resume spinner
+    // detection at once. Ctrl+Enter (LF) inserts a newline and Shift+Tab (CSI Z)
+    // cycles Claude's mode — like Shift+Enter, both make Windows ConPTY repaint
+    // and re-emit a stale ✻, so suppress briefly so a burst can't pair into a
+    // false "working". Plain typing is left alone (no delay anywhere).
+    match bytes {
+        b"\r" => p.session.clear_suppression(),
+        b"\n" | b"\x1b[Z" => p.session.suppress_activity(EDIT_KEY_SUPPRESS_MS),
+        b"\x1b" | b"\x03" => p.session.note_interrupt(),
+        _ => {}
+    }
+    // Track the typed line so a remote pane can remember the ssh command
+    // that built it (see `Session::startup_cmd`). Only real keystrokes go
+    // through here, which is why it isn't done inside `write`.
+    p.session.note_typed(bytes);
+    // Enter in a far shell: the command as the SCREEN shows it (completed,
+    // recalled) is what Arbiter reads a `cd` or an agent launch from, and a
+    // bare launch gets its conversation named before the Enter goes through
+    // (see `Session::on_remote_enter`).
+    if bytes == b"\r" {
+        // Also the cheapest way to know the user is opening a chooser
+        // themselves: `/model` and friends report through no hook, and
+        // draw the footer a real prompt draws.
+        let profile = p.session.agent().map(|a| a.screen());
+        let (row, slash) = p
+            .session
+            .term()
+            .lock()
+            .map(|t| (t.cursor_row_text(), profile.is_some_and(|pr| t.input_row_is_slash(pr))))
+            .unwrap_or_default();
+        if slash {
+            p.session.note_slash_command();
+        }
+        if let Some(completion) = p.session.on_remote_enter(&row, name_sessions) {
+            p.session.write(&completion);
+        }
+    }
+    p.session.write(bytes);
+}
+
 /// Every message, then bring the banners in line with whatever it changed.
 ///
 /// A wrapper rather than a tail call inside `update_app`, because most of its arms
@@ -1772,6 +1837,7 @@ fn dismiss_top_overlay(state: &mut State) -> bool {
 /// iced rebuilds every window's tree on every message.
 fn update(state: &mut State, message: Message) -> Task<Message> {
     let task = update_app(state, message);
+    web_share_ui::sync(state);
     presize::run(state);
     pane_banner::refresh(state);
     banner_preview::refresh(state);
@@ -1782,6 +1848,7 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
     match message {
         Message::Files(m) => return files_pane::update(state, m),
         Message::Banner(m) => return banner_preview::update(state, m),
+        Message::Web(m) => return web_share_ui::update(state, m),
         // A no-op: processing any message makes iced redraw, which is the whole point
         // (the terminal-output wake fires this so new PTY output renders on-demand).
         Message::Redraw => {
@@ -1905,51 +1972,8 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             }
             let name_sessions = state.settings.name_remote_claude_sessions;
             let ws = state.active_mut();
-            if let Some(p) = ws.panes.get_mut(ws.focus) {
-                // Typing returns the view to the live bottom + clears selection.
-                if let Ok(mut t) = p.session.term().lock() {
-                    t.scroll_to_bottom();
-                    t.clear_selection();
-                }
-                // Enter (CR) submits → real working is imminent, so resume spinner
-                // detection at once. Ctrl+Enter (LF) inserts a newline and Shift+Tab (CSI Z)
-                // cycles Claude's mode — like Shift+Enter, both make Windows ConPTY repaint
-                // and re-emit a stale ✻, so suppress briefly so a burst can't pair into a
-                // false "working". Plain typing is left alone (no delay anywhere).
-                match bytes.as_slice() {
-                    b"\r" => p.session.clear_suppression(),
-                    b"\n" | b"\x1b[Z" => p.session.suppress_activity(EDIT_KEY_SUPPRESS_MS),
-                    b"\x1b" | b"\x03" => p.session.note_interrupt(),
-                    _ => {}
-                }
-                // Track the typed line so a remote pane can remember the ssh command
-                // that built it (see `Session::startup_cmd`). Only real keystrokes go
-                // through here, which is why it isn't done inside `write`.
-                p.session.note_typed(&bytes);
-                // Enter in a far shell: the command as the SCREEN shows it (completed,
-                // recalled) is what Arbiter reads a `cd` or an agent launch from, and a
-                // bare launch gets its conversation named before the Enter goes through
-                // (see `Session::on_remote_enter`).
-                if bytes.as_slice() == b"\r" {
-                    // Also the cheapest way to know the user is opening a chooser
-                    // themselves: `/model` and friends report through no hook, and
-                    // draw the footer a real prompt draws.
-                    let profile = p.session.agent().map(|a| a.screen());
-                    let (row, slash) = p
-                        .session
-                        .term()
-                        .lock()
-                        .map(|t| (t.cursor_row_text(), profile.is_some_and(|pr| t.input_row_is_slash(pr))))
-                        .unwrap_or_default();
-                    if slash {
-                        p.session.note_slash_command();
-                    }
-                    if let Some(completion) = p.session.on_remote_enter(&row, name_sessions) {
-                        p.session.write(&completion);
-                    }
-                }
-                p.session.write(&bytes);
-            }
+            let focus = ws.focus;
+            type_into(ws, focus, &bytes, name_sessions);
         }
         Message::ShiftEnter => {
             if state.connect_prompt.is_some() {
@@ -2941,6 +2965,7 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             if id == state.main_window {
                 // Capture the final layout (incl. each terminal's current cwd) on exit.
                 save_session(state);
+                web_share_ui::shutdown();
                 return iced::exit();
             }
             if state.overview_window == Some(id) {
@@ -3534,6 +3559,7 @@ fn modal_is_open(state: &State) -> bool {
         || state.explorer_menu.is_some()
         || state.ws_tab_menu.is_some()
         || state.wol_menu.is_some()
+        || web_share_ui::menu_open(state)
         || state.usage_org_menu
         || state.rename_ws.is_some()
         || state.rename_confirm.is_some()
@@ -3592,6 +3618,9 @@ fn modal_overlay(state: &State) -> Option<Element<'_, Message>> {
     }
     if let Some(m) = &state.wol_menu {
         return Some(wol_menu_view(state, m));
+    }
+    if let Some(menu) = web_share_ui::menu_view(state) {
+        return Some(menu);
     }
     // The org picker layers above Settings (it's reached from the Settings "Switch
     // organization" button), so check it first; dismissing it returns to Settings.
@@ -4188,6 +4217,10 @@ fn settings_dialog_view(state: &State) -> Element<'static, Message> {
                 settings_tab_item("Wake on LAN", SettingsTab::WakeOnLan, state.settings_tab),
                 settings_tab_item("Notifications", SettingsTab::Notifications, state.settings_tab),
             ]
+            .push_maybe(
+                web_share_ui::AVAILABLE
+                    .then(|| settings_tab_item("Web access", SettingsTab::WebAccess, state.settings_tab)),
+            )
             .spacing(2),
             Space::with_height(Length::Fill),
             text(format!("Arbiter {} · native", env!("CARGO_PKG_VERSION")))
@@ -4388,6 +4421,7 @@ fn settings_dialog_view(state: &State) -> Element<'static, Message> {
             ]
             .spacing(12)
         }
+        SettingsTab::WebAccess => web_share_ui::settings_view(state),
         SettingsTab::WakeOnLan => {
             let mut col = column![
                 settings_section("Machines"),
@@ -4735,10 +4769,11 @@ fn tab_pill(
     let icon = mdi_path::CONSOLE;
     // Type icon + close go near-white on the active tab (visible), muted otherwise.
     let fg = if active { TXT_PRIMARY } else { TXT_MUTED };
-    let mut content = row![cmdi(icon, 12.0, fg), names.name(&ws.name, 12.0)]
-        .spacing(4)
-        .align_y(iced::Center)
-        .height(Length::Fixed(26.0));
+    let mut content = row![].spacing(4).align_y(iced::Center).height(Length::Fixed(26.0));
+    if let Some(shared) = web_share_ui::tab_dot(ws) {
+        content = content.push(nudge_down_1px(shared));
+    }
+    content = content.push(cmdi(icon, 12.0, fg)).push(names.name(&ws.name, 12.0));
     // After the name, before the close: a pulsing dot when a terminal in this workspace
     // has Claude working (azure) or needing attention (amber, takes priority), ringed
     // while an agent here has a shell running in the background.
@@ -4920,6 +4955,9 @@ fn overflow_row(i: usize, ws: &Workspace, active: bool, hovered: bool, dragging:
     .spacing(6)
     .align_y(iced::Center)
     .height(Length::Fixed(OVERFLOW_ROW_H));
+    if let Some(shared) = web_share_ui::tab_dot(ws) {
+        content = content.push(nudge_down_1px(shared));
+    }
     let dot = workspace_dot(ws);
     if workspace_has_shells(ws) {
         content = content.push(tab_ring(dot));
@@ -6678,6 +6716,7 @@ fn main_view(state: &State) -> Element<'_, Message> {
             data.session.show_reconnect() && state.connect_prompt.is_none(),
             state.attach_inflight.get(&data.session.id()).map(|a| a.host.as_str()),
             pane_banner::hidden(state, data),
+            web_share_ui::header_button(state, &data.history_id, pane),
             header_round,
         ))
         .on_right_press(Message::HeaderMenuOpen(pane))
@@ -7289,7 +7328,9 @@ fn overview_view(state: &State) -> Element<'_, Message> {
                 seg(g.staged) + seg(g.unstaged) + seg(g.untracked)
             });
             let shells_px = if shells > 0 { 22.0 + shells.to_string().len() as f32 * 6.5 } else { 0.0 };
-            let reserved = 66.0 + git_px + shells_px + if running { 19.0 } else { 0.0 };
+            let shared = web_share_ui::overview_chip(&data.history_id);
+            let shared_px = shared.as_ref().map_or(0.0, |(_, w)| *w + 8.0);
+            let reserved = 66.0 + git_px + shells_px + shared_px + if running { 19.0 } else { 0.0 };
             let max_chars = (((state.overview_size.width - reserved) / 6.0) as i32).max(6) as usize;
 
             // Left: the agent's icon (when one runs) + terminal name. Raised 1px so the
@@ -7323,6 +7364,9 @@ fn overview_view(state: &State) -> Element<'_, Message> {
                         .spacing(3)
                         .align_y(iced::Center),
                 );
+            }
+            if let Some((chip, _)) = shared {
+                r = r.push(chip);
             }
             let r = r.push(container(indicator(dot, 12)).width(Length::Fixed(22.0)).center_x(Length::Fixed(22.0)));
 
@@ -8576,6 +8620,7 @@ fn pane_header(
     needs_reconnect: bool,
     copying_to: Option<&str>,
     banner_hidden: Option<&'static str>,
+    web_share: Option<Element<'static, Message>>,
     round: iced::border::Radius,
 ) -> Element<'static, Message> {
     let color = if focused {
@@ -8626,6 +8671,9 @@ fn pane_header(
                     ..Default::default()
                 }),
         );
+    }
+    if let Some(button) = web_share {
+        right = right.push(button);
     }
     // Shell gone, or a remote session dropped: the only useful action left on this pane
     // is to bring it back, so the button shows only then and is tinted amber to read as
@@ -9373,6 +9421,7 @@ fn subscription(state: &State) -> Subscription<Message> {
         usage_subscription(),
         term_wake_subscription(),
         explorer_fs_subscription(),
+        web_share_ui::subscription(),
     ]);
     #[cfg(target_os = "macos")]
     let base = Subscription::batch([base, quit_request_subscription()]);
@@ -10567,6 +10616,7 @@ fn main() -> iced::Result {
                 usage_refresh_started_ms: None,
                 usage_refresh_escalated: false,
                 wol_menu: None,
+                web: Default::default(),
                 wol_new_name: String::new(),
                 wol_new_mac: String::new(),
                 wol_add_error: None,

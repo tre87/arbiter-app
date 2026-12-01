@@ -16,7 +16,9 @@ the repo root. The user-facing binary is `arbiter` (source: `src/bin/iced_shell.
   session and the turn end. `term_signal::tests::live` probes which terminal sequences the
   platform PTY forwards (ConPTY forwards OSC 0, 9, 9;4, 777 and BEL, 2026-09-24).
 - **Compile-check Windows code from macOS/Linux** (the DirectWrite path only builds on
-  Windows): `cargo check --bin arbiter --target x86_64-pc-windows-gnu --features usage-helper`
+  Windows): `cargo check --bin arbiter --target x86_64-pc-windows-gnu --features usage-helper`.
+  Web access builds ring, which needs a C compiler for the target (`brew install
+  mingw-w64`); without one add `--no-default-features`, which leaves web access out.
 - **The debug log** (`src/debug.rs`) is a setting (General, Troubleshooting, off by
   default): `arbiter-debug.log` next to the executable, or in the data dir when that is
   not writable, moved to `.old.log` at 32 MB. Hook subcommands are processes of their
@@ -233,6 +235,34 @@ Space) and nothing reaches the PTY; Escape closes via `dismiss_top_overlay`. A s
 starts the checkmark (fast tick while `sent` is set) and `Tick` closes the menu after
 `WOL_SENT_SHOW_MS`. The dropdown's x is estimated from the titlebar button widths in
 `wol_menu_view`, not measured.
+
+## Web access: a terminal shared to a browser (2026-12-01)
+
+A pane can be shared to a browser on the network over HTTPS and a WebSocket, with
+xterm.js on the other side. Off by default, behind the cargo feature `web-share`, and
+built to be removable. `docs/WEB-SHARE.md` has the protocol, the security rules, every
+place the app touches it and how to take it out; read it before changing any of it.
+
+- **Server:** `src/web_share/` (`Hub` in `mod.rs`, `server.rs`, `auth.rs`, `cert.rs`,
+  the page in `page/`, xterm.js vendored in `assets/web/`). One thread with a
+  current-thread tokio runtime, parked while idle; the port is open only while
+  something is shared.
+- **UI:** `src/bin/web_share_ui.rs`, or `web_share_off.rs` (the same functions doing
+  nothing) without the feature, so `iced_shell.rs` calls it with no `cfg`.
+- **Output** leaves through a tap on `VtTerm` (`TermTap`, called from `feed` and
+  `resize` under the terminal's lock); a browser starts from `VtTerm::snapshot_ansi`
+  and is given a new snapshot, never a backlog, when it lags or the grid is resized.
+- **Input** comes back as `Message::Web` and goes through `type_into`, the same
+  function the keyboard uses, so it must arrive one key event per frame.
+- **The browser's terminal must never answer the program's queries** (Arbiter's
+  already has): the page swallows them, the server drops them again.
+- **The indicators are stills:** violet for shared, magenta for a browser connected,
+  on the header button, a dot of its own left of the workspace tab's icon, and the
+  overview. A share adds nothing to `needs_fast_tick`.
+- **Unverified:** the app's own button and Settings section were built without being
+  seen (no screen capture where they were written), and nothing was run on Windows or
+  from a second machine. The server, the page and a real shell were checked with
+  headless Chrome through `web_share::tests::live`.
 
 ## Wheel over Claude: the frozen status row and the nudge
 

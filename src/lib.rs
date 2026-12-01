@@ -30,6 +30,8 @@ pub mod start_queue;
 pub mod term;
 pub mod term_signal;
 pub mod usage_share;
+#[cfg(feature = "web-share")]
+pub mod web_share;
 pub mod wol;
 #[cfg(all(test, windows))]
 mod winit_fork;

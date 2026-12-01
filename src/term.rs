@@ -204,6 +204,29 @@ pub struct VtTerm {
     /// generation it already drew (see `gpu::TermGpu::prepare`), so a mutating method
     /// that forgets to bump it leaves a stale frame until the next change.
     generation: u64,
+    /// A second viewer of this terminal (see `TermTap`), if one is attached.
+    tap: Option<Arc<dyn TermTap>>,
+}
+
+/// A second viewer of a terminal: it is handed the bytes the grid was fed, in order, and
+/// told when those bytes alone no longer reproduce the picture and it must take a new
+/// `VtTerm::snapshot_ansi`. Both calls are made with the terminal's lock held, so they
+/// must not block, and a snapshot taken under that lock is exact as of the last call.
+pub trait TermTap: Send + Sync {
+    fn output(&self, bytes: &[u8]);
+    fn resync(&self);
+}
+
+/// History lines a snapshot carries above the screen.
+pub const SNAPSHOT_HISTORY: usize = 1000;
+
+/// The colours a snapshot's default and indexed colours stand for.
+pub struct Theme {
+    pub fg: (u8, u8, u8),
+    pub bg: (u8, u8, u8),
+    pub ansi: [(u8, u8, u8); 16],
+    /// How SGR 1 is drawn: 1 a bold face, 2 a brighter colour, 3 both, 0 neither.
+    pub intense: u8,
 }
 
 impl VtTerm {
@@ -229,7 +252,12 @@ impl VtTerm {
             responses,
             signals,
             generation: 0,
+            tap: None,
         }
+    }
+
+    pub fn set_tap(&mut self, tap: Option<Arc<dyn TermTap>>) {
+        self.tap = tap;
     }
 
     pub fn generation(&self) -> u64 {
@@ -247,7 +275,17 @@ impl VtTerm {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.generation += 1;
+        let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.parser.advance(&mut self.term, bytes);
+        if let Some(tap) = &self.tap {
+            // A snapshot taken on the alternate screen cannot carry the primary one, so a
+            // viewer that joined there has nothing to come back to.
+            if was_alt && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+                tap.resync();
+            } else {
+                tap.output(bytes);
+            }
+        }
         if self.term.mode().contains(TermMode::SHOW_CURSOR) {
             let p = self.term.grid().cursor.point;
             self.cursor_shown_at = (p.line.0.max(0) as usize, p.column.0);
@@ -357,6 +395,9 @@ impl VtTerm {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.generation += 1;
         self.term.resize(Size { cols, rows });
+        if let Some(tap) = &self.tap {
+            tap.resync();
+        }
     }
 
     /// Scroll the display by `lines` into scrollback (positive = up/older),
@@ -842,6 +883,103 @@ impl VtTerm {
         }
     }
 
+    pub fn theme(&self) -> Theme {
+        let t = |c: Rgb| (c.r, c.g, c.b);
+        Theme {
+            fg: t(self.default_fg),
+            bg: bg(),
+            ansi: std::array::from_fn(|i| t(self.palette[i])),
+            intense: INTENSE_STYLE.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The live terminal as escape sequences: written to a freshly reset terminal of the
+    /// same size, they give the same screen, cursor and input modes, with up to
+    /// `SNAPSHOT_HISTORY` lines of scrollback above. Colours are written as the program
+    /// set them (default, indexed or RGB), so the reader needs `theme` to match. Reads the
+    /// live grid whatever the local view is scrolled to.
+    ///
+    /// Not carried: the primary screen while the alternate one is up (`feed` asks a tap to
+    /// resync when it returns), scroll margins, saved cursor, character sets, hyperlinks
+    /// and the kitty keyboard modes.
+    pub fn snapshot_ansi(&self) -> Vec<u8> {
+        use std::fmt::Write;
+        let grid = self.term.grid();
+        let mode = *self.term.mode();
+        let rows = self.term.screen_lines() as i32;
+        let cols = self.term.columns();
+        let alt = mode.contains(TermMode::ALT_SCREEN);
+        let first = if alt { 0 } else { -(grid.history_size().min(SNAPSHOT_HISTORY) as i32) };
+        let mut out = String::with_capacity((rows - first) as usize * cols);
+        if alt {
+            out.push_str("\x1b[?1049h");
+        }
+        out.push_str("\x1b[H");
+        let plain = Pen::default();
+        let mut pen = plain;
+        for l in first..rows {
+            let line = &grid[Line(l)];
+            // A row that wrapped is written to its last column so the reader's own
+            // autowrap joins it to the next one, as it was here.
+            let wrapped = cols > 0 && line[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            let end = if wrapped {
+                cols
+            } else {
+                (0..cols).rev().find(|&c| !Pen::of(&line[Column(c)]).is_blank(line[Column(c)].c)).map_or(0, |c| c + 1)
+            };
+            for c in 0..end {
+                let cell = &line[Column(c)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let want = Pen::of(cell);
+                if want != pen {
+                    want.write(&mut out);
+                    pen = want;
+                }
+                out.push(if (cell.c as u32) < 0x20 { ' ' } else { cell.c });
+                for &z in cell.zerowidth().unwrap_or_default() {
+                    out.push(z);
+                }
+            }
+            if !wrapped && l < rows - 1 {
+                // Reset first: a line feed that scrolls fills the new row with the
+                // current background.
+                if pen != plain {
+                    out.push_str("\x1b[0m");
+                    pen = plain;
+                }
+                out.push_str("\r\n");
+            }
+        }
+        let cursor = &grid.cursor;
+        let _ = write!(out, "\x1b[0m\x1b[{};{}H", cursor.point.line.0.max(0) + 1, cursor.point.column.0 + 1);
+        let template = Pen::of(&cursor.template);
+        if template != plain {
+            template.write(&mut out);
+        }
+        for (flag, on, seq) in [
+            (TermMode::SHOW_CURSOR, false, "\x1b[?25l"),
+            (TermMode::LINE_WRAP, false, "\x1b[?7l"),
+            (TermMode::APP_CURSOR, true, "\x1b[?1h"),
+            (TermMode::APP_KEYPAD, true, "\x1b="),
+            (TermMode::ORIGIN, true, "\x1b[?6h"),
+            (TermMode::INSERT, true, "\x1b[4h"),
+            (TermMode::LINE_FEED_NEW_LINE, true, "\x1b[20h"),
+            (TermMode::BRACKETED_PASTE, true, "\x1b[?2004h"),
+            (TermMode::MOUSE_REPORT_CLICK, true, "\x1b[?1000h"),
+            (TermMode::MOUSE_DRAG, true, "\x1b[?1002h"),
+            (TermMode::MOUSE_MOTION, true, "\x1b[?1003h"),
+            (TermMode::UTF8_MOUSE, true, "\x1b[?1005h"),
+            (TermMode::SGR_MOUSE, true, "\x1b[?1006h"),
+        ] {
+            if mode.contains(flag) == on {
+                out.push_str(seq);
+            }
+        }
+        out.into_bytes()
+    }
+
     fn resolve(&self, color: Color, is_fg: bool) -> Rgb {
         match color {
             Color::Spec(rgb) => rgb,
@@ -877,6 +1015,99 @@ impl VtTerm {
             Color::Indexed(i) if (i as usize) < 8 => self.palette[i as usize + 8],
             other => self.resolve(other, true),
         }
+    }
+}
+
+/// What SGR has to say about a cell, for `VtTerm::snapshot_ansi`.
+#[derive(Clone, Copy, PartialEq)]
+struct Pen {
+    fg: Color,
+    bg: Color,
+    underline: Option<Color>,
+    flags: Flags,
+}
+
+impl Default for Pen {
+    fn default() -> Self {
+        Pen {
+            fg: Color::Named(NamedColor::Foreground),
+            bg: Color::Named(NamedColor::Background),
+            underline: None,
+            flags: Flags::empty(),
+        }
+    }
+}
+
+impl Pen {
+    const STYLE: Flags = Flags::BOLD
+        .union(Flags::DIM)
+        .union(Flags::ITALIC)
+        .union(Flags::INVERSE)
+        .union(Flags::HIDDEN)
+        .union(Flags::STRIKEOUT)
+        .union(Flags::ALL_UNDERLINES);
+
+    fn of(cell: &alacritty_terminal::term::cell::Cell) -> Self {
+        let flags = cell.flags & Self::STYLE;
+        let underline = cell.underline_color().filter(|_| flags.intersects(Flags::ALL_UNDERLINES));
+        Pen { fg: cell.fg, bg: cell.bg, underline, flags }
+    }
+
+    /// Whether a cell with this pen and character shows nothing on a cleared row, so a
+    /// row's trailing run of them need not be written.
+    fn is_blank(&self, c: char) -> bool {
+        (c == ' ' || c == '\t' || c == '\0')
+            && self.bg == Color::Named(NamedColor::Background)
+            && !self.flags.intersects(Flags::INVERSE | Flags::STRIKEOUT | Flags::ALL_UNDERLINES)
+    }
+
+    fn write(&self, out: &mut String) {
+        use std::fmt::Write;
+        out.push_str("\x1b[0");
+        for (flag, code) in [
+            (Flags::BOLD, ";1"),
+            (Flags::DIM, ";2"),
+            (Flags::ITALIC, ";3"),
+            (Flags::UNDERLINE, ";4"),
+            (Flags::DOUBLE_UNDERLINE, ";4:2"),
+            (Flags::UNDERCURL, ";4:3"),
+            (Flags::DOTTED_UNDERLINE, ";4:4"),
+            (Flags::DASHED_UNDERLINE, ";4:5"),
+            (Flags::INVERSE, ";7"),
+            (Flags::HIDDEN, ";8"),
+            (Flags::STRIKEOUT, ";9"),
+        ] {
+            if self.flags.contains(flag) {
+                out.push_str(code);
+            }
+        }
+        for (color, base) in [(self.fg, 30), (self.bg, 40)] {
+            match color {
+                Color::Named(n) if (n as usize) < 8 => {
+                    let _ = write!(out, ";{}", base + n as usize);
+                }
+                Color::Named(n) if (n as usize) < 16 => {
+                    let _ = write!(out, ";{}", base + 60 + n as usize - 8);
+                }
+                Color::Named(_) => {}
+                Color::Indexed(i) => {
+                    let _ = write!(out, ";{};5;{i}", base + 8);
+                }
+                Color::Spec(c) => {
+                    let _ = write!(out, ";{};2;{};{};{}", base + 8, c.r, c.g, c.b);
+                }
+            }
+        }
+        match self.underline {
+            Some(Color::Spec(c)) => {
+                let _ = write!(out, ";58:2::{}:{}:{}", c.r, c.g, c.b);
+            }
+            Some(Color::Indexed(i)) => {
+                let _ = write!(out, ";58:5:{i}");
+            }
+            _ => {}
+        }
+        out.push('m');
     }
 }
 
@@ -1429,5 +1660,150 @@ mod tests {
         assert!(t.cursor_grace_remaining().is_none());
         t.feed(b"\x1b[?25h");
         assert_eq!(t.cursor(), (0, 0, true));
+    }
+
+    /// Every line a snapshot covers, cell by cell, plus the cursor and the modes it sets.
+    fn picture(t: &super::VtTerm) -> Vec<String> {
+        use super::{Column, Flags, Line, Pen, TermMode, SNAPSHOT_HISTORY};
+        use alacritty_terminal::grid::Dimensions;
+        let grid = t.term.grid();
+        let cols = t.term.columns();
+        let first = -(grid.history_size().min(SNAPSHOT_HISTORY) as i32);
+        let mut out = Vec::new();
+        for l in first..t.term.screen_lines() as i32 {
+            let line = &grid[Line(l)];
+            let mut row = format!("{l}:");
+            for c in 0..cols {
+                let cell = &line[Column(c)];
+                let pen = Pen::of(cell);
+                let ch = if matches!(cell.c, '\t' | '\0') { ' ' } else { cell.c };
+                let layout = cell.flags
+                    & (Flags::WRAPLINE | Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+                row += &format!(
+                    "[{ch}{:?} {:?} {:?} {:?} {:?} {:?}]",
+                    cell.zerowidth().unwrap_or_default(),
+                    pen.fg,
+                    pen.bg,
+                    pen.underline,
+                    pen.flags,
+                    layout
+                );
+            }
+            out.push(row);
+        }
+        let carried = TermMode::SHOW_CURSOR
+            | TermMode::LINE_WRAP
+            | TermMode::APP_CURSOR
+            | TermMode::APP_KEYPAD
+            | TermMode::ORIGIN
+            | TermMode::INSERT
+            | TermMode::LINE_FEED_NEW_LINE
+            | TermMode::BRACKETED_PASTE
+            | TermMode::MOUSE_MODE
+            | TermMode::UTF8_MOUSE
+            | TermMode::SGR_MOUSE
+            | TermMode::ALT_SCREEN;
+        out.push(format!("cursor {:?} pen {:?}", grid.cursor.point, Pen::of(&grid.cursor.template).flags));
+        out.push(format!("modes {:?}", *t.term.mode() & carried));
+        out
+    }
+
+    fn assert_snapshot_reproduces(cols: usize, rows: usize, input: &[u8]) {
+        let mut a = super::VtTerm::new(cols, rows);
+        a.feed(input);
+        let snapshot = a.snapshot_ansi();
+        let mut b = super::VtTerm::new(cols, rows);
+        b.feed(&snapshot);
+        let (pa, pb) = (picture(&a), picture(&b));
+        assert_eq!(pa.len(), pb.len(), "line count; snapshot: {:?}", String::from_utf8_lossy(&snapshot));
+        for (x, y) in pa.iter().zip(&pb) {
+            assert_eq!(x, y, "snapshot: {:?}", String::from_utf8_lossy(&snapshot));
+        }
+    }
+
+    #[test]
+    fn a_snapshot_reproduces_styles_and_colours() {
+        assert_snapshot_reproduces(
+            30,
+            6,
+            "plain \x1b[1mbold\x1b[0m \x1b[2;3mdim italic\x1b[0m\r\n\
+             \x1b[31mred \x1b[92mbright \x1b[38;5;208mindexed \x1b[38;2;1;2;3mrgb\x1b[0m\r\n\
+             \x1b[44m on blue \x1b[0m \x1b[7minverse\x1b[0m \x1b[9mstrike\x1b[0m\r\n\
+             \x1b[4:3;58:2::255:0:0mcurly\x1b[0m \x1b[21mdouble\x1b[0m \x1b[8mhidden\x1b[0m\r\n\
+             \x1b[41m\x1b[K\x1b[0m\r\n\
+             tab\there e\u{301} \x1b[35mleft on"
+                .as_bytes(),
+        );
+    }
+
+    #[test]
+    fn a_snapshot_reproduces_wide_characters_and_wrapped_rows() {
+        assert_snapshot_reproduces(
+            10,
+            5,
+            "中文字 ab\r\n0123456789abcdefghijKLMNO\r\n12345678中x\r\n0123456789\r\nend".as_bytes(),
+        );
+    }
+
+    #[test]
+    fn a_snapshot_carries_scrollback() {
+        let mut input = Vec::new();
+        for i in 0..40 {
+            input.extend_from_slice(format!("\x1b[3{}mline {i}\x1b[0m\r\n", i % 8).as_bytes());
+        }
+        input.extend_from_slice(b"$ ");
+        assert_snapshot_reproduces(20, 6, &input);
+    }
+
+    #[test]
+    fn a_snapshot_carries_the_cursor_and_the_modes() {
+        assert_snapshot_reproduces(
+            20,
+            5,
+            b"one\r\ntwo\r\nthree\x1b[2;2H\x1b[?25l\x1b[?1h\x1b=\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[4h",
+        );
+        assert_snapshot_reproduces(20, 5, b"shell\r\n\x1b[?1049h\x1b[2J\x1b[H\x1b[42m full screen \x1b[0m\x1b[3;4Hx");
+        assert_snapshot_reproduces(20, 5, b"\x1b[?7l\x1b[?1000h\x1b[?1003h\x1b[20h");
+    }
+
+    #[test]
+    fn a_snapshot_reads_the_live_screen_when_the_view_is_scrolled() {
+        let mut a = super::VtTerm::new(20, 4);
+        for i in 0..20 {
+            a.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let live = a.snapshot_ansi();
+        a.scroll(5);
+        assert_eq!(a.snapshot_ansi(), live);
+    }
+
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<String>>);
+    impl super::TermTap for Recorded {
+        fn output(&self, bytes: &[u8]) {
+            self.0.lock().unwrap().push(String::from_utf8_lossy(bytes).into_owned());
+        }
+        fn resync(&self) {
+            self.0.lock().unwrap().push("<resync>".into());
+        }
+    }
+
+    // A viewer is resynced exactly when the bytes it was given stop being enough: the
+    // grid changed size, or the program left an alternate screen the viewer may have
+    // joined on.
+    #[test]
+    fn a_tap_gets_the_output_and_is_resynced_on_a_resize_and_on_leaving_the_alt_screen() {
+        let tap = std::sync::Arc::new(Recorded::default());
+        let mut t = super::VtTerm::new(20, 5);
+        t.feed(b"before");
+        t.set_tap(Some(tap.clone()));
+        t.feed(b"a");
+        t.feed(b"\x1b[?1049h");
+        t.feed(b"b");
+        t.feed(b"\x1b[?1049l");
+        t.resize(30, 5);
+        t.set_tap(None);
+        t.feed(b"after");
+        assert_eq!(*tap.0.lock().unwrap(), ["a", "\x1b[?1049h", "b", "<resync>", "<resync>"]);
     }
 }

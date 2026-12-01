@@ -318,6 +318,31 @@ pub struct Settings {
     /// its default (see `agent_enabled`), so a new agent needs no migration.
     #[serde(default)]
     pub agents: BTreeMap<String, bool>,
+    /// Web access (Settings, Web access; `web_share`). Kept in builds without the
+    /// feature too, so the file reads the same either way.
+    #[serde(default)]
+    pub web_share: WebShareSettings,
+}
+
+/// What Settings, Web access holds. Which terminals are shared is never saved.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct WebShareSettings {
+    /// Offer the share button in terminal headers. Off by default, and cannot be turned
+    /// on while `password_hash` is empty.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The web access password as an Argon2id PHC string; empty until one is set.
+    #[serde(default)]
+    pub password_hash: String,
+    /// The port to listen on; `None` is the default (`web_share::DEFAULT_PORT`).
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// The user's own certificate and key (PEM files). Both set, they are used in place
+    /// of the certificate Arbiter generates.
+    #[serde(default)]
+    pub own_cert: Option<String>,
+    #[serde(default)]
+    pub own_key: Option<String>,
 }
 
 impl Settings {
@@ -476,6 +501,7 @@ impl Default for Settings {
             banner_hide_idle: true,
             graphics_backend: GraphicsBackend::Auto,
             agents: BTreeMap::new(),
+            web_share: WebShareSettings::default(),
         }
     }
 }

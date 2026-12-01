@@ -132,11 +132,37 @@ tao = { version = "0.30", optional = true }
 # works in the claude.ai webview (macOS needs a menu item to bind ⌘V).
 muda = { version = "0.13", optional = true }
 
+# Web access (src/web_share): a shared pane's terminal served to a browser over HTTPS
+# and a WebSocket. All of it is optional and behind `web-share`; see docs/WEB-SHARE.md.
+# rustls with ring, not the default aws-lc-rs, which needs cmake and nasm to build.
+axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio", "ws", "form"] }
+hyper = { version = "1", optional = true, features = ["server", "http1"] }
+hyper-util = { version = "0.1", optional = true, features = ["tokio", "service"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile = { version = "2", optional = true }
+rcgen = { version = "0.13", optional = true, default-features = false, features = ["ring", "pem"] }
+time = { version = "0.3", optional = true }
+argon2 = { version = "0.5", optional = true }
+getrandom = { version = "0.2", optional = true }
+sha2 = { version = "0.10", optional = true }
+base64 = { version = "0.22", optional = true }
+
+[dev-dependencies]
+# The loopback tests' browser stand-in. The version axum already builds.
+tokio-tungstenite = "0.29"
+futures-util = { version = "0.3", features = ["sink"] }
+
 [features]
 # On by default so `cargo run --bin iced_shell` builds the usage webview with no
 # extra flags. Opt out with `--no-default-features` for a lean build (no wry/tao;
 # on Linux that also avoids needing webkit2gtk dev libs).
-default = ["usage-helper"]
+default = ["usage-helper", "web-share"]
+web-share = [
+    "dep:axum", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio-rustls",
+    "dep:rustls-pemfile", "dep:rcgen", "dep:time", "dep:argon2", "dep:getrandom", "dep:sha2",
+    "dep:base64", "tokio/net", "tokio/sync", "tokio/io-util", "tokio/rt", "tokio/macros",
+]
 # webview2-com is Windows-only (declared under [target.'cfg(windows)'.dependencies]),
 # so this `dep:` activates it only when targeting Windows; mac builds ignore it.
 usage-helper = ["dep:wry", "dep:tao", "dep:muda", "dep:webview2-com"]
