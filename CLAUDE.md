@@ -259,10 +259,10 @@ place the app touches it and how to take it out; read it before changing any of 
 - **The indicators are stills:** violet for shared, magenta for a browser connected,
   on the header button, a dot of its own left of the workspace tab's icon, and the
   overview. A share adds nothing to `needs_fast_tick`.
-- **Unverified:** the app's own button and Settings section were built without being
-  seen (no screen capture where they were written), and nothing was run on Windows or
-  from a second machine. The server, the page and a real shell were checked with
-  headless Chrome through `web_share::tests::live`.
+- **Checked:** the server, the page and a real shell with headless Chrome through
+  `web_share::tests::live`, and the app's own button, menu and Settings section by the
+  user on macOS (2026-12-01). Nothing has been run on Windows, and idle CPU with a
+  share open has not been measured.
 
 ## Wheel over Claude: the frozen status row and the nudge
 

@@ -129,8 +129,8 @@ reading the password hash from `session.json`.
   127.0.0.1 (login, lockout, origin, read-only, resync, lag, stop).
 - `cargo test --lib web_share::tests::live -- --ignored --nocapture` shares a real shell
   on this machine alone and prints two links and the password, for a browser by hand.
-- Not yet run: a share from the app's own button on Windows, a phone on the LAN, Claude
-  typed to from the browser.
+- The app's own button, menu and Settings section were confirmed working by the user on
+  macOS (2026-12-01). Not yet run: anything on Windows, and idle CPU with a share open.
 - The Windows compile check from macOS needs a C compiler for the target because of
   ring (`brew install mingw-w64`); without one, check with
   `--no-default-features --features usage-helper`, which leaves web access out.
