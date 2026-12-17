@@ -7,6 +7,8 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-17
+
 ### Added
 - **Web access: open a terminal in a browser.** With Settings, Web access switched on
   (off by default, and only once a password is set), each terminal's header has a share
