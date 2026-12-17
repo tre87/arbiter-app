@@ -7,6 +7,8 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+## [1.9.2] - 2026-12-17
+
 ### Fixed
 - **The activity log shows how long a call really took.** Many calls read `0ms`: the time
   was taken when Arbiter heard of the call's start and end, which often arrive together.
