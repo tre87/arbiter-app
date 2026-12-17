@@ -520,6 +520,12 @@ nothing of it remains.
   The shell classifier is ours (`classify_shell`): Web when any command reaches the
   network, Files when every command only touches files, Shell otherwise; a here-document's
   body is skipped, so its text never becomes a label.
+- **A call's duration is Claude's own** (`duration_ms` in the PostToolUse payload, seen
+  in 2.1.346, carried as `ToolEnded::took_ms`, `Call::duration`). The start and end
+  stamps are when `agent_watch` applied the lines, and its 80 ms debounce often applies
+  both in one pass, which showed most calls as `0ms`; they are only the fallback. Claude
+  measures whole milliseconds, so under one shows as `<1ms`. The same payloads carry
+  `model` and `context_window.context_window_size`, not yet used.
 - **Async means a call's end can reach the log before its start.** `activity::Board`
   keeps such ends (`early_ends`) for the start that follows. Measured with Claude 2.1.346
   (`agent_shim::tests::live_claude_reports_tool_calls`): every call gets both, a

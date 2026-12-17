@@ -397,7 +397,12 @@ pub fn encode_event(kind: AgentKind, session: Option<&str>, ev: &AgentEvent, t: 
             line["label"] = serde_json::json!(call.label);
             line["sub"] = serde_json::json!(sub);
         }
-        AgentEvent::ToolEnded { status, .. } => line["status"] = serde_json::json!(status),
+        AgentEvent::ToolEnded { status, took_ms, .. } => {
+            line["status"] = serde_json::json!(status);
+            if let Some(ms) = took_ms {
+                line["took_ms"] = serde_json::json!(ms);
+            }
+        }
         _ => {}
     }
     line.to_string()
@@ -434,6 +439,7 @@ pub fn decode_event(line: &str) -> Option<(AgentKind, Option<String>, AgentEvent
         "tool_end" => AgentEvent::ToolEnded {
             id: text("id")?,
             status: serde_json::from_value(v.get("status")?.clone()).ok()?,
+            took_ms: v.get("took_ms").and_then(|ms| ms.as_u64()),
         },
         _ => return None,
     };
@@ -821,6 +827,10 @@ mod tests {
                 "an end for {id}"
             );
         }
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::ToolEnded { took_ms: Some(_), .. })),
+            "Claude times its tools (duration_ms), which the log shows in place of its own stamps"
+        );
         let _ = std::fs::remove_dir_all(&data);
     }
 

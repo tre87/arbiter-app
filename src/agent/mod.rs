@@ -114,8 +114,9 @@ pub enum AgentEvent {
     /// A tool call began, already classified for the activity log by the hook process
     /// (`activity::classify`): names only. `sub` when a sub-agent made it.
     ToolStarted { id: String, call: crate::activity::Classified, sub: bool },
-    /// That call ended.
-    ToolEnded { id: String, status: crate::activity::Status },
+    /// That call ended. `took_ms` is how long it ran by the agent's own measure, when it
+    /// says (Claude's `duration_ms`).
+    ToolEnded { id: String, status: crate::activity::Status, took_ms: Option<u64> },
 }
 
 /// A hook invocation, normalized: the conversation it came from (for agents that host

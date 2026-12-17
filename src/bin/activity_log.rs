@@ -633,7 +633,7 @@ fn call_spans(c: &Call) -> Vec<Piece> {
 /// How long a call took, or has taken so far, with a mark for one still running, failed
 /// or stopped.
 fn call_time(c: &Call, now: u64) -> Vec<Piece> {
-    let took = format_duration(c.ended_ms.unwrap_or(now).saturating_sub(c.started_ms));
+    let took = format_duration(c.duration(now));
     let (mark, color) = match c.status {
         Status::Running => (Some(glyph::HOURGLASS), category_color(c.category)),
         Status::Failed => (Some(glyph::CROSS), FAILED),

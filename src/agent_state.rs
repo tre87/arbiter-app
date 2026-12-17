@@ -364,7 +364,7 @@ impl AgentHandle {
             AgentEvent::SubagentStopped { id } => b.subagent_stopped(id),
             AgentEvent::BackgroundAgents { ids } => b.subagents_running(ids),
             AgentEvent::ToolStarted { id, call, sub } => b.tool_started(id, call.clone(), *sub, now),
-            AgentEvent::ToolEnded { id, status } => b.tool_ended(id, *status, now),
+            AgentEvent::ToolEnded { id, status, took_ms } => b.tool_ended(id, *status, *took_ms, now),
             AgentEvent::NeedsAttention | AgentEvent::SessionEnded => {}
         }
     }

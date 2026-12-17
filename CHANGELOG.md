@@ -7,6 +7,12 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+### Fixed
+- **The activity log shows how long a call really took.** Many calls read `0ms`: the time
+  was taken when Arbiter heard of the call's start and end, which often arrive together.
+  It now shows Claude's own timing of each tool, to the millisecond, and `<1ms` for one
+  quicker than that.
+
 ## [1.9.1] - 2026-12-17
 
 ### Fixed

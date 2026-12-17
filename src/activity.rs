@@ -54,7 +54,19 @@ pub struct Call {
     pub sub: bool,
     pub started_ms: u64,
     pub ended_ms: Option<u64>,
+    /// How long the call ran, as the agent measured it (Claude's `duration_ms`). The two
+    /// timestamps above are when Arbiter heard of the start and the end, which the event
+    /// log's batching can put in the same moment.
+    pub took_ms: Option<u64>,
     pub status: Status,
+}
+
+impl Call {
+    /// How long the call ran, or has run so far at `now`: the agent's own measure when
+    /// it gave one.
+    pub fn duration(&self, now: u64) -> u64 {
+        self.took_ms.unwrap_or_else(|| self.ended_ms.unwrap_or(now).saturating_sub(self.started_ms))
+    }
 }
 
 /// A line of the log that is not a tool call.
@@ -97,7 +109,16 @@ pub struct Board {
     session: Option<String>,
     /// When the turn now running started, at its prompt or report (0 = none).
     turn_ms: u64,
-    early_ends: Vec<(String, Status, u64)>,
+    early_ends: Vec<EarlyEnd>,
+}
+
+/// A call's end heard before its start, kept for the start that follows.
+#[derive(Clone, Debug)]
+struct EarlyEnd {
+    id: String,
+    status: Status,
+    took_ms: Option<u64>,
+    at: u64,
 }
 
 impl Board {
@@ -118,10 +139,10 @@ impl Board {
         if self.call_mut(id).is_some() {
             return;
         }
-        let early = self.early_ends.iter().position(|(e, _, _)| e == id).map(|i| self.early_ends.remove(i));
-        let (status, ended_ms) = match early {
-            Some((_, status, at)) => (status, Some(at.max(now))),
-            None => (Status::Running, None),
+        let early = self.early_ends.iter().position(|e| e.id == id).map(|i| self.early_ends.remove(i));
+        let (status, ended_ms, took_ms) = match early {
+            Some(e) => (e.status, Some(e.at.max(now)), e.took_ms),
+            None => (Status::Running, None, None),
         };
         self.calls += 1;
         self.push(Line::Call(Call {
@@ -132,19 +153,22 @@ impl Board {
             sub,
             started_ms: now,
             ended_ms,
+            took_ms,
             status,
         }));
     }
 
-    pub fn tool_ended(&mut self, id: &str, status: Status, now: u64) {
+    /// A call ended; `took_ms` is how long it ran by the agent's own measure, if it said.
+    pub fn tool_ended(&mut self, id: &str, status: Status, took_ms: Option<u64>, now: u64) {
         match self.call_mut(id) {
             Some(c) if c.status == Status::Running => {
                 c.status = status;
                 c.ended_ms = Some(now);
+                c.took_ms = took_ms;
             }
             Some(_) => {}
             None => {
-                self.early_ends.push((id.to_string(), status, now));
+                self.early_ends.push(EarlyEnd { id: id.to_string(), status, took_ms, at: now });
                 if self.early_ends.len() > EARLY_ENDS {
                     self.early_ends.remove(0);
                 }
@@ -230,10 +254,12 @@ impl Board {
     }
 }
 
-/// A duration the way a terminal prints one: `302ms`, `5.8s`, `1m05s`.
+/// A duration the way a terminal prints one: `302ms`, `5.8s`, `1m05s`. Agents measure in
+/// whole milliseconds, so under one is `<1ms`, not a 0 that reads as "did not run".
 pub fn format_duration(ms: u64) -> String {
     match ms {
-        0..=999 => format!("{ms}ms"),
+        0 => "<1ms".to_string(),
+        1..=999 => format!("{ms}ms"),
         1_000..=59_999 => format!("{:.1}s", ms as f64 / 1000.0),
         _ => format!("{}m{:02}s", ms / 60_000, (ms / 1000) % 60),
     }
@@ -834,18 +860,32 @@ mod tests {
         b.tool_started("t1", bash("cargo test"), false, 10);
         b.tool_started("t1", bash("cargo test"), false, 11);
         assert_eq!((b.calls, b.running()), (1, 1));
-        b.tool_ended("t1", Status::Ok, 20);
+        b.tool_ended("t1", Status::Ok, None, 20);
         assert_eq!(b.running(), 0);
         assert_eq!(calls(&b)[0].ended_ms, Some(20));
+        assert_eq!(calls(&b)[0].duration(99), 10, "with no measure of its own, from when it was heard of");
+    }
+
+    // The agent's own timing beats the timestamps, which the event log's batching can
+    // put in the same moment.
+    #[test]
+    fn a_call_takes_the_time_the_agent_measured() {
+        let mut b = Board::default();
+        b.tool_started("t1", bash("ls"), false, 100);
+        b.tool_ended("t1", Status::Ok, Some(12), 100);
+        assert_eq!(calls(&b)[0].duration(500), 12);
+        assert_eq!(format_duration(calls(&b)[0].duration(500)), "12ms");
+        b.tool_started("t2", bash("ls"), false, 200);
+        assert_eq!(calls(&b)[1].duration(450), 250, "a running call counts up from its start");
     }
 
     #[test]
     fn an_end_before_its_start_is_kept_for_it() {
         let mut b = Board::default();
-        b.tool_ended("t1", Status::Failed, 5);
+        b.tool_ended("t1", Status::Failed, Some(7), 5);
         b.tool_started("t1", bash("cargo"), false, 6);
         let c = calls(&b)[0];
-        assert_eq!((c.status, c.ended_ms), (Status::Failed, Some(6)));
+        assert_eq!((c.status, c.ended_ms, c.took_ms), (Status::Failed, Some(6), Some(7)));
     }
 
     #[test]
@@ -899,7 +939,7 @@ mod tests {
         b.tool_started("long", bash("sleep"), false, 0);
         for i in 0..KEEP + 10 {
             b.tool_started(&format!("t{i}"), bash("ls"), false, 1);
-            b.tool_ended(&format!("t{i}"), Status::Ok, 2);
+            b.tool_ended(&format!("t{i}"), Status::Ok, None, 2);
         }
         assert_eq!(b.lines.len(), KEEP);
         assert!(calls(&b).iter().any(|c| c.id == "long"));
@@ -907,6 +947,7 @@ mod tests {
 
     #[test]
     fn durations_read_like_a_terminal() {
+        assert_eq!(format_duration(0), "<1ms");
         assert_eq!(format_duration(302), "302ms");
         assert_eq!(format_duration(5_840), "5.8s");
         assert_eq!(format_duration(65_000), "1m05s");

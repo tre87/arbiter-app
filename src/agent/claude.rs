@@ -306,7 +306,10 @@ impl Agent for Claude {
                     _ if v.get("is_interrupt").and_then(|b| b.as_bool()) == Some(true) => Status::Stopped,
                     _ => Status::Failed,
                 };
-                AgentEvent::ToolEnded { id: id.to_string(), status }
+                // Claude's own timing of the tool, which the event log's batching blurs
+                // (seen in 2.1.346's payloads).
+                let took_ms = v.get("duration_ms").and_then(|d| d.as_u64());
+                AgentEvent::ToolEnded { id: id.to_string(), status, took_ms }
             }
             "Notification" => match field(&v, &["notification_type"]).unwrap_or("") {
                 // `idle_prompt` is never attention: it fires after ~60s idle and would
@@ -672,15 +675,18 @@ mod tests {
             r#"{"session_id":"s","hook_event_name":"PreToolUse","agent_id":"a1","tool_name":"Bash","tool_use_id":"toolu_2","tool_input":{"command":"git push"}}"#,
         );
         assert!(matches!(&from_sub.events[..], [AgentEvent::ToolStarted { sub: true, .. }]));
-        let ok = hook(r#"{"session_id":"s","hook_event_name":"PostToolUse","tool_use_id":"toolu_1","tool_response":{"x":1}}"#);
-        assert_eq!(ok.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Ok }]);
+        // Claude times the tool itself: 2.1.346 puts `duration_ms` in the payload.
+        let ok = hook(
+            r#"{"session_id":"s","hook_event_name":"PostToolUse","tool_use_id":"toolu_1","tool_response":{"x":1},"duration_ms":12}"#,
+        );
+        assert_eq!(ok.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Ok, took_ms: Some(12) }]);
         let failed = hook(r#"{"session_id":"s","hook_event_name":"PostToolUseFailure","tool_use_id":"toolu_1","error":"boom"}"#);
-        assert_eq!(failed.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Failed }]);
+        assert_eq!(failed.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Failed, took_ms: None }]);
         let stopped =
             hook(r#"{"session_id":"s","hook_event_name":"PostToolUseFailure","tool_use_id":"toolu_1","is_interrupt":true}"#);
-        assert_eq!(stopped.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Stopped }]);
+        assert_eq!(stopped.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Stopped, took_ms: None }]);
         // The round trip through the log keeps every field.
-        for ev in started.events.iter().chain(&from_sub.events).chain(&failed.events) {
+        for ev in started.events.iter().chain(&from_sub.events).chain(&ok.events).chain(&failed.events) {
             let line = crate::agent_shim::encode_event(AgentKind::Claude, Some("s"), ev, 1);
             assert_eq!(crate::agent_shim::decode_event(&line).map(|(_, _, e)| e).as_ref(), Some(ev));
         }
