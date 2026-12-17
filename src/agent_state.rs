@@ -360,11 +360,12 @@ impl AgentHandle {
             AgentEvent::TurnStarted => b.report(now),
             AgentEvent::TurnEnded => b.turn_ended(now),
             AgentEvent::Interrupted => b.interrupted(now),
-            AgentEvent::SubagentStarted { id } => b.subagent_started(id),
+            AgentEvent::SubagentStarted { id, name } => b.subagent_started(id, name, now),
             AgentEvent::SubagentStopped { id } => b.subagent_stopped(id),
             AgentEvent::BackgroundAgents { ids } => b.subagents_running(ids),
-            AgentEvent::ToolStarted { id, call, sub } => b.tool_started(id, call.clone(), *sub, now),
-            AgentEvent::ToolEnded { id, status, took_ms } => b.tool_ended(id, *status, *took_ms, now),
+            AgentEvent::ToolStarted { id, call, sub } => b.tool_started(id, call.clone(), sub.as_deref(), now),
+            AgentEvent::ToolEnded { id, status, took_ms, lines } => b.tool_ended(id, *status, *took_ms, *lines, now),
+            AgentEvent::PermissionAsked { call } => b.permission_asked(call.clone(), now),
             AgentEvent::NeedsAttention | AgentEvent::SessionEnded => {}
         }
     }
@@ -635,7 +636,7 @@ impl AgentHandle {
             AgentEvent::SessionBound { .. } => {}
             // The activity log's alone: a call says nothing the lifecycle does not
             // already read from the screen and the turn's hooks.
-            AgentEvent::ToolStarted { .. } | AgentEvent::ToolEnded { .. } => {}
+            AgentEvent::ToolStarted { .. } | AgentEvent::ToolEnded { .. } | AgentEvent::PermissionAsked { .. } => {}
             AgentEvent::TurnStarted => {
                 // After the turn end it follows, even inside the same millisecond: an
                 // agent woken by a report starts its next turn the instant one ends.
@@ -664,7 +665,7 @@ impl AgentHandle {
                 self.hook_attention.store(false, Ordering::Relaxed);
                 self.forget_pending();
             }
-            AgentEvent::SubagentStarted { id } => {
+            AgentEvent::SubagentStarted { id, .. } => {
                 let mut subs = self.subagents.lock().unwrap();
                 if !subs.iter().any(|(s, _)| s == id) {
                     subs.push((id.clone(), now_ms()));
@@ -959,6 +960,8 @@ impl AgentHandle {
         // Stop to clear that sticky hook attention, so a menu leaving clears it. A
         // markerless prompt never sets a menu, so it still clears via activity or Stop.
         self.hook_attention.store(false, Ordering::Relaxed);
+        // The gap began when this was scheduled; that is when the user answered.
+        self.activity.lock().unwrap().dialog_closed(now_ms().saturating_sub(MENU_GONE_CONFIRM_MS));
         crate::debug::debug_log(&format!("pane {}: menu gone", self.pane_id));
         true
     }
@@ -1115,6 +1118,8 @@ impl AgentHandle {
     /// UI: the user sent Esc or Ctrl+C to this pane.
     pub fn note_interrupt(&self) {
         self.interrupt_ms.store(now_ms(), Ordering::Relaxed);
+        // Esc at a permission or a question is its "no", and no hook says so.
+        self.activity.lock().unwrap().user_interrupted(now_ms());
         // An interrupted turn's sub-agents go with it, and no stop is promised for them;
         // nor for a prompt queued behind it.
         self.forget_pending();
@@ -1419,7 +1424,7 @@ mod tests {
     fn subagents_are_counted_by_their_start_and_stop_reports() {
         let h = handle();
         let ev = |e: AgentEvent| h.apply(AgentKind::Claude, Some("s1"), &e);
-        let started = |id: &str| AgentEvent::SubagentStarted { id: id.into() };
+        let started = |id: &str| AgentEvent::SubagentStarted { id: id.into(), name: String::new() };
         let stopped = |id: &str| AgentEvent::SubagentStopped { id: id.into() };
         assert_eq!(h.snapshot().subagents, 0);
         ev(started("a"));
@@ -1450,7 +1455,7 @@ mod tests {
     fn a_turn_that_leaves_subagents_running_is_not_a_finish() {
         let h = handle();
         let ev = |e: AgentEvent| h.apply(AgentKind::Claude, Some("s1"), &e);
-        let started = |id: &str| AgentEvent::SubagentStarted { id: id.into() };
+        let started = |id: &str| AgentEvent::SubagentStarted { id: id.into(), name: String::new() };
         let stopped = |id: &str| AgentEvent::SubagentStopped { id: id.into() };
         let running = |ids: &[&str]| AgentEvent::BackgroundAgents { ids: ids.iter().map(|s| s.to_string()).collect() };
         let settle = || std::thread::sleep(Duration::from_millis(super::STOP_CONFIRM_MS + 80));
@@ -1497,7 +1502,7 @@ mod tests {
     fn a_report_still_owed_at_a_turns_end_is_not_the_finish() {
         let h = handle();
         let ev = |e: AgentEvent| h.apply(AgentKind::Claude, Some("s1"), &e);
-        let started = |id: &str| AgentEvent::SubagentStarted { id: id.into() };
+        let started = |id: &str| AgentEvent::SubagentStarted { id: id.into(), name: String::new() };
         let stopped = |id: &str| AgentEvent::SubagentStopped { id: id.into() };
         let running = |ids: &[&str]| AgentEvent::BackgroundAgents { ids: ids.iter().map(|s| s.to_string()).collect() };
         for id in ["a", "b", "c"] {
@@ -1538,7 +1543,7 @@ mod tests {
     fn a_wake_up_that_never_comes_is_given_up_on() {
         let h = handle();
         let ev = |e: AgentEvent| h.apply(AgentKind::Claude, Some("s1"), &e);
-        ev(AgentEvent::SubagentStarted { id: "a".into() });
+        ev(AgentEvent::SubagentStarted { id: "a".into(), name: String::new() });
         ev(AgentEvent::BackgroundAgents { ids: vec!["a".into()] });
         ev(AgentEvent::TurnEnded);
         ev(AgentEvent::TurnStarted);
@@ -1554,7 +1559,7 @@ mod tests {
         // Started and finished inside one turn: its result came back in that turn.
         let h = handle();
         let ev = |e: AgentEvent| h.apply(AgentKind::Claude, Some("s1"), &e);
-        ev(AgentEvent::SubagentStarted { id: "f".into() });
+        ev(AgentEvent::SubagentStarted { id: "f".into(), name: String::new() });
         ev(AgentEvent::SubagentStopped { id: "f".into() });
         ev(AgentEvent::BackgroundAgents { ids: Vec::new() });
         ev(AgentEvent::TurnEnded);
@@ -1569,8 +1574,8 @@ mod tests {
     fn a_lost_stop_report_is_put_right_by_the_agents_own_account() {
         let h = handle();
         let ev = |e: AgentEvent| h.apply(AgentKind::Claude, Some("s1"), &e);
-        ev(AgentEvent::SubagentStarted { id: "a".into() });
-        ev(AgentEvent::SubagentStarted { id: "b".into() });
+        ev(AgentEvent::SubagentStarted { id: "a".into(), name: String::new() });
+        ev(AgentEvent::SubagentStarted { id: "b".into(), name: String::new() });
         assert_eq!(h.snapshot().lifecycle, Lifecycle::Working);
         // One it never heard start is taken on trust; one it thought running is dropped.
         ev(AgentEvent::BackgroundAgents { ids: vec!["b".into(), "c".into()] });

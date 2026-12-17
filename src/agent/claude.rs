@@ -279,10 +279,24 @@ impl Agent for Claude {
                 return HookOutcome { session, events };
             }
             "SessionEnd" => AgentEvent::SessionEnded,
-            "PermissionRequest" => AgentEvent::NeedsAttention,
+            // The tool it asks about is classified here like a call, for the activity
+            // log's pending line. Claude asks this way for a question too
+            // (AskUserQuestion, seen in 2.1.351), and it comes just after the tool's
+            // own PreToolUse, with no `tool_use_id` of its own.
+            "PermissionRequest" => {
+                let mut events = vec![AgentEvent::NeedsAttention];
+                if let Some(tool) = field(&v, &["tool_name"]) {
+                    let input = v.get("tool_input").unwrap_or(&serde_json::Value::Null);
+                    events.push(AgentEvent::PermissionAsked { call: crate::activity::classify(tool, input) });
+                }
+                return HookOutcome { session, events };
+            }
             // Counted by id, so one without an id cannot be counted at all.
             name @ ("SubagentStart" | "SubagentStop") => match field(&v, &["agent_id"]) {
-                Some(id) if name == "SubagentStart" => AgentEvent::SubagentStarted { id: id.to_string() },
+                Some(id) if name == "SubagentStart" => AgentEvent::SubagentStarted {
+                    id: id.to_string(),
+                    name: crate::activity::plain_name(field(&v, &["agent_type"]).unwrap_or(""), 48),
+                },
                 Some(id) => AgentEvent::SubagentStopped { id: id.to_string() },
                 None => return HookOutcome::default(),
             },
@@ -296,7 +310,7 @@ impl Agent for Claude {
                 let input = v.get("tool_input").unwrap_or(&serde_json::Value::Null);
                 let call = crate::activity::classify(tool, input);
                 // Claude names the sub-agent a call came from; the main loop's carry none.
-                let sub = field(&v, &["agent_id"]).is_some_and(|a| !a.is_empty());
+                let sub = field(&v, &["agent_id"]).filter(|a| !a.is_empty()).map(str::to_string);
                 AgentEvent::ToolStarted { id: id.to_string(), call, sub }
             }
             name @ ("PostToolUse" | "PostToolUseFailure") => {
@@ -309,7 +323,13 @@ impl Agent for Claude {
                 // Claude's own timing of the tool, which the event log's batching blurs
                 // (seen in 2.1.346's payloads).
                 let took_ms = v.get("duration_ms").and_then(|d| d.as_u64());
-                AgentEvent::ToolEnded { id: id.to_string(), status, took_ms }
+                // What an edit changed, counted from Claude's own diff of it; only the
+                // two numbers leave this process.
+                let lines = match (status, field(&v, &["tool_name"]), v.get("tool_response")) {
+                    (Status::Ok, Some(tool), Some(response)) => crate::activity::changed_lines(tool, response),
+                    _ => None,
+                };
+                AgentEvent::ToolEnded { id: id.to_string(), status, took_ms, lines }
             }
             "Notification" => match field(&v, &["notification_type"]).unwrap_or("") {
                 // `idle_prompt` is never attention: it fires after ~60s idle and would
@@ -544,10 +564,23 @@ mod tests {
             }]
         );
         assert_eq!(hook(r#"{"session_id":"s","hook_event_name":"Stop","stop_hook_active":false}"#).events, vec![AgentEvent::TurnEnded]);
+        // What it asks about goes to the activity log, classified like a call: the
+        // command's name, never the line.
         assert_eq!(
-            hook(r#"{"session_id":"s","hook_event_name":"PermissionRequest","tool_name":"Bash"}"#).events,
-            vec![AgentEvent::NeedsAttention]
+            hook(r#"{"session_id":"s","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf /secret/place"}}"#).events,
+            vec![
+                AgentEvent::NeedsAttention,
+                AgentEvent::PermissionAsked {
+                    call: crate::activity::Classified {
+                        category: crate::activity::Category::Files,
+                        verb: "bash".into(),
+                        label: "rm".into(),
+                        path: None,
+                    }
+                }
+            ]
         );
+        assert_eq!(hook(r#"{"session_id":"s","hook_event_name":"PermissionRequest"}"#).events, vec![AgentEvent::NeedsAttention]);
         assert_eq!(
             hook(r#"{"session_id":"s","hook_event_name":"Notification","notification_type":"permission_prompt","message":"Claude needs your permission to use Bash"}"#).events,
             vec![AgentEvent::NeedsAttention]
@@ -594,7 +627,7 @@ mod tests {
         assert!(hook(r#"{"session_id":"s","hook_event_name":"PreToolUse"}"#).events.is_empty());
         assert_eq!(
             hook(r#"{"session_id":"s","hook_event_name":"SubagentStart","agent_id":"a1b2","agent_type":"Explore"}"#).events,
-            vec![AgentEvent::SubagentStarted { id: "a1b2".into() }]
+            vec![AgentEvent::SubagentStarted { id: "a1b2".into(), name: "Explore".into() }]
         );
         assert_eq!(
             hook(r#"{"session_id":"s","hook_event_name":"SubagentStop","agent_id":"a1b2","agent_type":"Explore","last_assistant_message":"done"}"#).events,
@@ -667,26 +700,48 @@ mod tests {
             category: crate::activity::Category::Files,
             verb: "write".into(),
             label: "src/main.rs".into(),
+            path: Some("/repo/src/main.rs".into()),
         };
-        assert_eq!(started.events, vec![AgentEvent::ToolStarted { id: "toolu_1".into(), call, sub: false }]);
+        assert_eq!(started.events, vec![AgentEvent::ToolStarted { id: "toolu_1".into(), call, sub: None }]);
         let line = crate::agent_shim::encode_event(AgentKind::Claude, Some("s"), &started.events[0], 1);
         assert!(!line.contains("SECRET"), "{line}");
         let from_sub = hook(
             r#"{"session_id":"s","hook_event_name":"PreToolUse","agent_id":"a1","tool_name":"Bash","tool_use_id":"toolu_2","tool_input":{"command":"git push"}}"#,
         );
-        assert!(matches!(&from_sub.events[..], [AgentEvent::ToolStarted { sub: true, .. }]));
+        assert!(matches!(&from_sub.events[..], [AgentEvent::ToolStarted { sub: Some(a), .. }] if a == "a1"));
         // Claude times the tool itself: 2.1.346 puts `duration_ms` in the payload.
         let ok = hook(
             r#"{"session_id":"s","hook_event_name":"PostToolUse","tool_use_id":"toolu_1","tool_response":{"x":1},"duration_ms":12}"#,
         );
-        assert_eq!(ok.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Ok, took_ms: Some(12) }]);
+        assert_eq!(ok.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Ok, took_ms: Some(12), lines: None }]);
+        // An edit's diff becomes two numbers (2.1.351's `structuredPatch`); its text stays here.
+        let edited = hook(
+            r#"{"session_id":"s","hook_event_name":"PostToolUse","tool_name":"Edit","tool_use_id":"toolu_3","duration_ms":2,"tool_response":{"filePath":"/r/a.txt","oldString":"SECRET","structuredPatch":[{"oldStart":1,"oldLines":2,"newStart":1,"newLines":2,"lines":[" one","-SECRET","+THREE"]}]}}"#,
+        );
+        assert_eq!(edited.events, vec![AgentEvent::ToolEnded { id: "toolu_3".into(), status: Status::Ok, took_ms: Some(2), lines: Some((1, 1)) }]);
+        let line = crate::agent_shim::encode_event(AgentKind::Claude, Some("s"), &edited.events[0], 1);
+        assert!(!line.contains("SECRET") && !line.contains("THREE"), "{line}");
         let failed = hook(r#"{"session_id":"s","hook_event_name":"PostToolUseFailure","tool_use_id":"toolu_1","error":"boom"}"#);
-        assert_eq!(failed.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Failed, took_ms: None }]);
+        assert_eq!(failed.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Failed, took_ms: None, lines: None }]);
         let stopped =
             hook(r#"{"session_id":"s","hook_event_name":"PostToolUseFailure","tool_use_id":"toolu_1","is_interrupt":true}"#);
-        assert_eq!(stopped.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Stopped, took_ms: None }]);
+        assert_eq!(stopped.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Stopped, took_ms: None, lines: None }]);
+        let asked = hook(
+            r#"{"session_id":"s","hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"SECRET?"}]}}"#,
+        );
+        let started_sub =
+            hook(r#"{"session_id":"s","hook_event_name":"SubagentStart","agent_id":"a1b2","agent_type":"Explore"}"#);
         // The round trip through the log keeps every field.
-        for ev in started.events.iter().chain(&from_sub.events).chain(&ok.events).chain(&failed.events) {
+        for ev in started
+            .events
+            .iter()
+            .chain(&from_sub.events)
+            .chain(&ok.events)
+            .chain(&edited.events)
+            .chain(&failed.events)
+            .chain(&asked.events)
+            .chain(&started_sub.events)
+        {
             let line = crate::agent_shim::encode_event(AgentKind::Claude, Some("s"), ev, 1);
             assert_eq!(crate::agent_shim::decode_event(&line).map(|(_, _, e)| e).as_ref(), Some(ev));
         }

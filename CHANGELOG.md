@@ -7,6 +7,31 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+### Added
+- **The activity log shows each call on its turn's timeline.** A thin bar beside every
+  line marks when the call ran within its turn and for how long, in the colour of its
+  kind of work, so a slow build or a long wait stands out at a glance. Dropped when the
+  pane is narrow.
+- **A turn's end says what the turn did.** The `done` line reads `in 1m12s · 9 calls ·
+  2 files +85 −3`, with a bar showing its calls by kind of work. Line counts come from
+  Claude's own record of each edit; the text of an edit never reaches the log.
+- **Fold a turn.** A finished turn's prompt line has an arrow that folds the turn to that
+  one line, with the same summary. Everything stays open unless you fold it.
+- **Questions and permissions are logged.** When Claude asks you something, shows a plan,
+  or asks permission to run a tool, a `pending` line says so until it is answered, then
+  how it went (answered, approved, allowed, denied, dismissed) and how long it waited. A
+  call waiting for permission shows an hourglass in place of a time.
+- **Sub-agents are threads.** A sub-agent starting is a line of its own, with its type
+  (`Explore`, `general-purpose`), and its calls hang under it on a guide line in a colour
+  of its own.
+- **A file name opens the file.** Click the name on a read or edit line to open it in the
+  workspace's editor.
+- **One menu for what the log shows.** The header button opens a menu with the kinds of
+  work on the left, each with how many calls it has, to show only one kind or only the
+  pending lines, and the terminal the log follows on the right.
+- **A spinner beside a running call,** and in the status line the calls per minute over
+  the last 12 minutes as a small sparkline.
+
 ## [1.9.2] - 2026-12-17
 
 ### Fixed

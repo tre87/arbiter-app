@@ -1134,7 +1134,7 @@ fn saved_to_config(
             // Old saves (pre-history) have no id → a fresh one, i.e. an empty history.
             let history_id = history_id.unwrap_or_else(new_history_id);
             if let Some(l) = activity_log {
-                let body = PaneBody::Log(activity_log::LogPane { follows: l.follows, color: l.color });
+                let body = PaneBody::Log(activity_log::LogPane::new(l.follows, l.color));
                 return pane_grid::Configuration::Pane(PaneData { body, name, shell: ShellKind::PowerShell, history_id });
             }
             // An agent on a far host reports nothing here that the queue could wait for.
@@ -6956,7 +6956,7 @@ fn main_view(state: &State) -> Element<'_, Message> {
                 let header: Element<Message> = mouse_area(activity_log::header(state, data, l, pane, focused, width, header_round))
                     .on_right_press(Message::HeaderMenuOpen(pane))
                     .into();
-                let body = mouse_area(activity_log::body(state, l)).on_right_press(Message::HeaderMenuOpen(pane));
+                let body = mouse_area(activity_log::body(state, l, pane, width)).on_right_press(Message::HeaderMenuOpen(pane));
                 let content = column![header, hline(), body].width(Length::Fill).height(Length::Fill);
                 return pane_grid::Content::new(pane_body(content.into(), pane, pane_round));
             }
@@ -7914,6 +7914,8 @@ mod mdi_path {
     pub const DELETE: &str = "M9,3V4H4V6H5V19A2,2 0 0,0 7,21H17A2,2 0 0,0 19,19V6H20V4H15V3H9M7,6H17V19H7V6M9,8V17H11V8H9M13,8V17H15V8H13Z";
     pub const CHEVRON_RIGHT: &str = "M8.59,16.58L13.17,12L8.59,7.41L10,6L16,12L10,18L8.59,16.58Z";
     pub const CHEVRON_DOWN: &str = "M7.41,8.58L12,13.17L16.59,8.58L18,10L12,16L6,10L7.41,8.58Z";
+    // The activity log's menu button (mdi "tune").
+    pub const TUNE: &str = "M3,17V19H9V17H3M3,5V7H13V5H3M13,21V19H21V17H13V15H11V21H13M7,9V11H3V13H7V15H9V9H7M21,13V11H11V13H21M15,9H17V7H21V5H17V3H15V9Z";
     pub const FILE_PLUS_OUTLINE: &str = "M14 2H6C4.89 2 4 2.9 4 4V20C4 21.11 4.89 22 6 22H13.81C13.28 21.09 13 20.05 13 19C13 18.67 13.03 18.33 13.08 18H6V4H13V9H18V13C18.7 13 19.37 13.12 20 13.34V8L14 2M18 15V18H15V20H18V23H20V20H23V18H20V15H18Z";
     pub const FOLDER_PLUS_OUTLINE: &str = "M20 6H12L10 4H4C2.9 4 2 4.9 2 6V18C2 19.1 2.9 20 4 20H20C21.1 20 22 19.1 22 18V8C22 6.9 21.1 6 20 6M20 18H4V6H9.17L11.17 8H20V18M11 12H13V14H15V16H13V18H11V16H9V14H11V12Z";
     pub const FILE_DOCUMENT_EDIT_OUTLINE: &str = "M5 3C3.9 3 3 3.9 3 5V19C3 20.1 3.9 21 5 21H12V19.1L19 12.1V9L13 3H5M12 4L18 10H12V4M21.04 12.1C20.9 12.1 20.76 12.16 20.65 12.27L19.65 13.27L21.72 15.34L22.72 14.34C22.94 14.12 22.94 13.75 22.72 13.53L21.47 12.28C21.36 12.17 21.2 12.1 21.04 12.1M19.06 13.88L13 19.94V22H15.06L21.12 15.95L19.06 13.88Z";

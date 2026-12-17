@@ -519,7 +519,11 @@ nothing of it remains.
   raw payload is never written to the debug log either (it holds the file being written).
   The shell classifier is ours (`classify_shell`): Web when any command reaches the
   network, Files when every command only touches files, Shell otherwise; a here-document's
-  body is skipped, so its text never becomes a label.
+  body is skipped, so its text never becomes a label. Besides names, three things reach
+  the log: a file tool's full path (`Classified::path`, for opening it from the log), the
+  lines an Edit or Write added and removed, counted in the hook from
+  `tool_response.structuredPatch` (`changed_lines`; a Write that creates a file has an
+  empty patch and counts its `content`), and a sub-agent's `agent_type` (`plain_name`).
 - **A call's duration is Claude's own** (`duration_ms` in the PostToolUse payload, seen
   in 2.1.346, carried as `ToolEnded::took_ms`, `Call::duration`). The start and end
   stamps are when `agent_watch` applied the lines, and its 80 ms debounce often applies
@@ -531,6 +535,26 @@ nothing of it remains.
   (`agent_shim::tests::live_claude_reports_tool_calls`): every call gets both, a
   sub-agent's calls carry its `agent_id` (shown under a guide line), and a sub-agent
   answers through a `SubagentHandback` tool.
+- **Pending lines: what the agent waited on you for** (`activity::Pending`). Claude's
+  `PermissionRequest` hook is classified like a tool call (`AgentEvent::PermissionAsked`)
+  and paired with the newest running call of the same kind, verb and label. Measured with
+  Claude 2.1.351 in `--permission-mode default` (an auto-mode session is never asked):
+  PreToolUse comes first, PermissionRequest 35 to 50 ms after (no `tool_use_id`), and an
+  allowed call's PostToolUse when it has run, its `duration_ms` leaving the wait out, so
+  the wait is the elapsed time less that (`resolve_pending`). AskUserQuestion and
+  ExitPlanMode fire the same pair; their line replaces the call's. **A denial with Esc
+  fires no hook at all** (no PostToolUseFailure, no Stop), so the answers come from the
+  screen: Esc or Ctrl+C in the pane (`note_interrupt`, `Board::user_interrupted`) is No,
+  the chooser confirmed gone (`confirm_menu_gone`, `Board::dialog_closed`) is Yes for
+  what is still waiting, and a turn's end is No for anything left.
+- **Turns, timelines and tallies** (`Board::shape`, worked out per drawing): a turn runs
+  from a prompt or a sub-agent's report to its `done`. Each line gets its place on its
+  turn's timeline, drawn as a bar by `Strip` (quads, no text); a call that waited for
+  approval is drawn from its end less Claude's duration, where it really ran. A `done`
+  line and a folded prompt get a `Tally` (calls, files, lines, the mix of kinds). A
+  prompt's tally exists only once its turn is over, so only a finished turn can be
+  folded (`LogPane::folded`, by `Mark::Prompt` number, emptied when the log follows
+  another terminal).
 - **The log lives on `AgentHandle`** (`activity: activity::Board`, fed only by `apply`,
   never deciding the lifecycle), copied for drawing (`Session::activity`). At most 400
   lines; a running call outlasts finished lines when it is full. A new conversation id
@@ -547,11 +571,16 @@ nothing of it remains.
   (`menu_direction_row`); `activity_log::place` splits the terminal and swaps the two for
   left or above, the terminal keeping 62%. Ctrl+Shift+G opens on the right. All of it
   only for a terminal running Claude (`activity_log::offered`), or to show its log.
-- **Which terminal a log follows** is chosen from the log header's link button, a menu of
-  the same popup sized to its longest entry, not an iced `pick_list`: a pick_list's
-  options are as wide as its closed control, so a narrow pane got a cramped list or a
-  control over the title. The header drops the button's word, then the name, then its
-  icon as the pane narrows (`HEADER_*_MIN`), from the pane width `main_view` passes in.
+- **One menu for what a log shows and which terminal it follows**: the log header's
+  sliders button (the filter's name in its colour while one is set) opens two columns,
+  Show (Everything, each kind of work with calls, Pending; `LogPane::filter`, not saved)
+  and Follow (every terminal), a popup sized to its longest entry, not an iced
+  `pick_list`: a pick_list's options are as wide as its closed control, so a narrow pane
+  got a cramped list. The rule between the columns is a layer of a `stack` over them: in
+  the row itself its Fill height made the row Fill (iced 0.13's `push` encloses child
+  sizes), and the menu ran to the window's bottom. The header drops the name, then its
+  icon as the pane narrows (`HEADER_*_MIN`), from the pane width `main_view` passes in;
+  the timeline column goes under `BARS_MIN`, the sparkline under `SPARK_MIN`.
 - **Move Pane** (every pane's menu, `move_pane_rows`): a row per neighbour
   (`pane_grid::State::adjacent`). Swap (`move_pane`) trades places, the split's ratio
   turned too when the two share a split (`shared_split`), so each keeps its size. Join
@@ -578,8 +607,13 @@ nothing of it remains.
   `Scrollbar` passed to `direction`: `direction` replaces the scrollbar whole, and an
   `anchor_bottom()` called before it was silently undone, which shipped in 1.9.0.
 - **True idle.** The log asks for no clock. A line arrives on a hook event, and a running
-  call's elapsed time moves only with the tick a working agent already has; otherwise it
-  is a still. Measured: 0.0% CPU with a log on screen once the calls stopped.
+  call's elapsed time, its bar and its spinner move only with the tick a working agent
+  already has; otherwise it is a still. A call waiting for permission shows an hourglass,
+  not a time: the agent is at a prompt then, no tick runs, and a count would stop dead.
+  Measured: 0 CPU over 15 s with a log on screen once the turn ended (2026-12-17, debug
+  build, macOS). A sub-agent with no stop holds the pane Working, and the tick with it,
+  by design. Building the log for a frame took 0.3 to 0.6 ms in a debug build, and
+  frames stayed 16 ms apart.
 - **Not there yet:** the context window (no hook carries token usage; it would need the
   transcript), remote Claude (no hooks over SSH), and Copilot and Codex (their adapters
   emit no tool events).
@@ -589,7 +623,8 @@ nothing of it remains.
   lines to `<data>/agent-events/<pane id>.jsonl` of an isolated run fills the log
   without an agent (the first pane's id is 1). A test layout saved after that remembers
   the pane as a Claude pane and relaunches `claude` on the next run; start from a fresh
-  `session.json` each time.
+  `session.json` each time. The hook freezes the UI for about 100 ms a shot in a debug
+  build (the PNG is encoded on the UI thread), which reads as lag to anyone watching.
 
 ## Claude usage bars: a webview in a helper process
 

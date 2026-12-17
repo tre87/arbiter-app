@@ -103,8 +103,9 @@ pub enum AgentEvent {
     Interrupted,
     /// The conversation ended. Not the process: Claude fires this on `/clear` too.
     SessionEnded,
-    /// The agent started a sub-agent; `id` is the agent's own name for it.
-    SubagentStarted { id: String },
+    /// The agent started a sub-agent; `id` is the agent's own name for it, `name` its
+    /// type (`Explore`), empty when the agent gives none.
+    SubagentStarted { id: String, name: String },
     /// That sub-agent finished.
     SubagentStopped { id: String },
     /// The agent's own account of the sub-agents it has running right now, which
@@ -112,11 +113,16 @@ pub enum AgentEvent {
     /// is put right by the next of these.
     BackgroundAgents { ids: Vec<String> },
     /// A tool call began, already classified for the activity log by the hook process
-    /// (`activity::classify`): names only. `sub` when a sub-agent made it.
-    ToolStarted { id: String, call: crate::activity::Classified, sub: bool },
+    /// (`activity::classify`): names only, and a file tool's path. `sub` is the sub-agent
+    /// that made it, by the agent's id.
+    ToolStarted { id: String, call: crate::activity::Classified, sub: Option<String> },
     /// That call ended. `took_ms` is how long it ran by the agent's own measure, when it
-    /// says (Claude's `duration_ms`).
-    ToolEnded { id: String, status: crate::activity::Status, took_ms: Option<u64> },
+    /// says (Claude's `duration_ms`); `lines` what it added and removed in a file.
+    ToolEnded { id: String, status: crate::activity::Status, took_ms: Option<u64>, lines: Option<(u32, u32)> },
+    /// The agent asked the user before going on, about `call` (classified like a tool
+    /// call): a permission for it, a question, a plan. For the activity log alone; the
+    /// lifecycle hears the same hook as `NeedsAttention`.
+    PermissionAsked { call: crate::activity::Classified },
 }
 
 /// A hook invocation, normalized: the conversation it came from (for agents that host

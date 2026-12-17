@@ -320,7 +320,10 @@ pub fn run_agent_hook(args: &[String]) {
     // The raw payload is how real fixtures are captured for the adapter tests. A tool
     // call's is not logged: it holds the call's input and output (a file being written,
     // a command's output), and the event it became says what the log needs.
-    let tool_call = outcome.events.iter().any(|e| matches!(e, AgentEvent::ToolStarted { .. } | AgentEvent::ToolEnded { .. }))
+    let tool_call = outcome
+        .events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::ToolStarted { .. } | AgentEvent::ToolEnded { .. } | AgentEvent::PermissionAsked { .. }))
         || stdin.windows(12).any(|w| w == b"\"tool_input\"");
     if tool_call {
         debug_log(&format!("agent-hook {}: args={rest:?} {:?}", a.id(), outcome.events));
@@ -374,11 +377,12 @@ pub fn encode_event(kind: AgentKind, session: Option<&str>, ev: &AgentEvent, t: 
         AgentEvent::TurnEnded => ("turn_ended", None, None),
         AgentEvent::Interrupted => ("interrupted", None, None),
         AgentEvent::SessionEnded => ("ended", None, None),
-        AgentEvent::SubagentStarted { id } => ("sub_started", Some(id.as_str()), None),
+        AgentEvent::SubagentStarted { id, .. } => ("sub_started", Some(id.as_str()), None),
         AgentEvent::SubagentStopped { id } => ("sub_stopped", Some(id.as_str()), None),
         AgentEvent::BackgroundAgents { .. } => ("sub_running", None, None),
         AgentEvent::ToolStarted { id, .. } => ("tool", Some(id.as_str()), None),
         AgentEvent::ToolEnded { id, .. } => ("tool_end", Some(id.as_str()), None),
+        AgentEvent::PermissionAsked { .. } => ("permission", None, None),
     };
     let mut line = serde_json::json!({
         "v": 1,
@@ -389,20 +393,33 @@ pub fn encode_event(kind: AgentKind, session: Option<&str>, ev: &AgentEvent, t: 
         "transcript": transcript,
         "t": t,
     });
+    let put_call = |line: &mut serde_json::Value, call: &crate::activity::Classified| {
+        line["category"] = serde_json::json!(call.category);
+        line["verb"] = serde_json::json!(call.verb);
+        line["label"] = serde_json::json!(call.label);
+        if let Some(path) = &call.path {
+            line["path"] = serde_json::json!(path);
+        }
+    };
     match ev {
         AgentEvent::BackgroundAgents { ids } => line["ids"] = serde_json::json!(ids),
+        AgentEvent::SubagentStarted { name, .. } if !name.is_empty() => line["name"] = serde_json::json!(name),
         AgentEvent::ToolStarted { call, sub, .. } => {
-            line["category"] = serde_json::json!(call.category);
-            line["verb"] = serde_json::json!(call.verb);
-            line["label"] = serde_json::json!(call.label);
-            line["sub"] = serde_json::json!(sub);
+            put_call(&mut line, call);
+            if let Some(sub) = sub {
+                line["sub"] = serde_json::json!(sub);
+            }
         }
-        AgentEvent::ToolEnded { status, took_ms, .. } => {
+        AgentEvent::ToolEnded { status, took_ms, lines, .. } => {
             line["status"] = serde_json::json!(status);
             if let Some(ms) = took_ms {
                 line["took_ms"] = serde_json::json!(ms);
             }
+            if let Some((added, removed)) = lines {
+                line["lines"] = serde_json::json!([added, removed]);
+            }
         }
+        AgentEvent::PermissionAsked { call } => put_call(&mut line, call),
         _ => {}
     }
     line.to_string()
@@ -414,6 +431,14 @@ pub fn decode_event(line: &str) -> Option<(AgentKind, Option<String>, AgentEvent
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     let kind: AgentKind = serde_json::from_value(v.get("agent")?.clone()).ok()?;
     let text = |k: &str| v.get(k).and_then(|s| s.as_str()).map(str::to_string);
+    let call = || {
+        Some(crate::activity::Classified {
+            category: serde_json::from_value(v.get("category")?.clone()).ok()?,
+            verb: text("verb").unwrap_or_default(),
+            label: text("label").unwrap_or_default(),
+            path: text("path"),
+        })
+    };
     let ev = match v.get("ev")?.as_str()? {
         "bound" => AgentEvent::SessionBound { id: text("id")?, transcript: text("transcript") },
         "turn_started" => AgentEvent::TurnStarted,
@@ -422,25 +447,24 @@ pub fn decode_event(line: &str) -> Option<(AgentKind, Option<String>, AgentEvent
         "turn_ended" => AgentEvent::TurnEnded,
         "interrupted" => AgentEvent::Interrupted,
         "ended" => AgentEvent::SessionEnded,
-        "sub_started" => AgentEvent::SubagentStarted { id: text("id")? },
+        "sub_started" => AgentEvent::SubagentStarted { id: text("id")?, name: text("name").unwrap_or_default() },
         "sub_stopped" => AgentEvent::SubagentStopped { id: text("id")? },
         "sub_running" => AgentEvent::BackgroundAgents {
             ids: v.get("ids")?.as_array()?.iter().filter_map(|id| id.as_str().map(str::to_string)).collect(),
         },
         "tool" => AgentEvent::ToolStarted {
             id: text("id")?,
-            call: crate::activity::Classified {
-                category: serde_json::from_value(v.get("category")?.clone()).ok()?,
-                verb: text("verb").unwrap_or_default(),
-                label: text("label").unwrap_or_default(),
-            },
-            sub: v.get("sub").and_then(|s| s.as_bool()).unwrap_or(false),
+            call: call()?,
+            // 1.9 wrote `true` for a sub-agent's call, without saying which.
+            sub: text("sub").or_else(|| (v.get("sub").and_then(|s| s.as_bool()) == Some(true)).then(String::new)),
         },
         "tool_end" => AgentEvent::ToolEnded {
             id: text("id")?,
             status: serde_json::from_value(v.get("status")?.clone()).ok()?,
             took_ms: v.get("took_ms").and_then(|ms| ms.as_u64()),
+            lines: v.get("lines").and_then(|l| Some((l.get(0)?.as_u64()? as u32, l.get(1)?.as_u64()? as u32))),
         },
+        "permission" => AgentEvent::PermissionAsked { call: call()? },
         _ => return None,
     };
     Some((kind, text("sid"), ev))
@@ -554,7 +578,8 @@ mod tests {
             AgentEvent::TurnEnded,
             AgentEvent::Interrupted,
             AgentEvent::SessionEnded,
-            AgentEvent::SubagentStarted { id: "a1b2".into() },
+            AgentEvent::SubagentStarted { id: "a1b2".into(), name: "Explore".into() },
+            AgentEvent::SubagentStarted { id: "a1b3".into(), name: String::new() },
             AgentEvent::SubagentStopped { id: "a1b2".into() },
             AgentEvent::BackgroundAgents { ids: vec!["a1b2".into(), "c3d4".into()] },
             AgentEvent::BackgroundAgents { ids: Vec::new() },
@@ -572,6 +597,11 @@ mod tests {
         assert_eq!(decode_event(r#"{"v":1,"agent":"claude","ev":"exploded"}"#), None);
         assert_eq!(decode_event(r#"{"v":1,"agent":"claude","ev":"bound"}"#), None, "a binding names its id");
         assert_eq!(decode_event("{\"v\":1,"), None);
+        // A sub-agent's call as 1.9 wrote it: marked, but not by which.
+        assert!(matches!(
+            decode_event(r#"{"v":1,"agent":"claude","ev":"tool","id":"t1","category":"files","verb":"read","label":"a.rs","sub":true}"#),
+            Some((_, _, AgentEvent::ToolStarted { sub: Some(s), .. })) if s.is_empty()
+        ));
     }
 
     // Setup writes a launcher per agent binary, each agent's launch files, and the
@@ -749,7 +779,7 @@ mod tests {
         let started: Vec<&String> = events
             .iter()
             .filter_map(|(_, _, e)| match e {
-                AgentEvent::SubagentStarted { id } => Some(id),
+                AgentEvent::SubagentStarted { id, .. } => Some(id),
                 _ => None,
             })
             .collect();
@@ -782,12 +812,13 @@ mod tests {
         } else {
             std::process::Command::new(s.bin_dir.join("claude"))
         };
-        let prompt = "Do these three steps in order. 1: use the Read tool on note.txt in the current \
+        let prompt = "Do these four steps in order. 1: use the Read tool on note.txt in the current \
                       directory. 2: use the Bash tool to run exactly `ls`. 3: start exactly one \
                       general-purpose sub-agent whose task is to use the Read tool on note.txt and \
-                      reply with the single word done. Then reply with the single word ok.";
+                      reply with the single word done. 4: use the Edit tool on note.txt to replace \
+                      PINEAPPLE-SECRET with PLUM. Then reply with the single word ok.";
         let out = cmd
-            .args(["--allowedTools", "Read,Bash,Agent,Task", "-p", prompt])
+            .args(["--allowedTools", "Read,Bash,Agent,Task,Edit", "-p", prompt])
             .envs(s.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .env(PANE_ID_ENV, "80")
             .env(SHIM_BIN_ENV, &s.bin_dir)
@@ -806,14 +837,25 @@ mod tests {
         let starts: Vec<(&String, &crate::activity::Classified, bool)> = events
             .iter()
             .filter_map(|e| match e {
-                AgentEvent::ToolStarted { id, call, sub } => Some((id, call, *sub)),
+                AgentEvent::ToolStarted { id, call, sub } => Some((id, call, sub.is_some())),
                 _ => None,
             })
             .collect();
         use crate::activity::Category;
         assert!(
-            starts.iter().any(|(_, c, sub)| c.verb == "read" && c.label.ends_with("note.txt") && !sub),
-            "the main loop's Read of note.txt"
+            starts.iter().any(|(_, c, sub)| c.verb == "read"
+                && c.label.ends_with("note.txt")
+                && c.path.as_deref().is_some_and(|p| p.ends_with("note.txt"))
+                && !sub),
+            "the main loop's Read of note.txt, with the path to open it by"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::ToolEnded { lines: Some((1, 1)), .. })),
+            "the edit's line counts"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::SubagentStarted { name, .. } if name == "general-purpose")),
+            "the sub-agent's type"
         );
         assert!(
             starts.iter().any(|(_, c, _)| c.category == Category::Files && c.verb == "bash" && c.label == "ls"),

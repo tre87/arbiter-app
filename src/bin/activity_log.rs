@@ -1,7 +1,8 @@
 //! The activity log: a pane that lists what one terminal's agent does, a line per tool
 //! call the way a terminal would print it: the time, an icon and a verb in the colour of
-//! the kind of work, what the call was about, and how long it took. A prompt, a turn's end
-//! and a new conversation are lines of their own. The model is
+//! the kind of work, what the call was about, its place on its turn's timeline, and how
+//! long it took. A prompt, a turn's end, a sub-agent starting, a question or permission
+//! the agent waited on, and a new conversation are lines of their own. The model is
 //! `arbiter_native::activity`, fed by the agent's hooks.
 //!
 //! A log follows a terminal by `PaneData::history_id`, so it keeps following across a
@@ -10,9 +11,13 @@
 //! plain which log is whose, and a click on either pill goes to the other pane.
 //!
 //! It asks for no clock of its own: a line arrives with a hook event (`agent_watch` wakes
-//! the UI), and a running call's time moves only with the tick a working agent already has.
+//! the UI), and a running call's time, its bar and its spinner move only with the tick a
+//! working agent already has.
 
-use arbiter_native::activity::{format_duration, Board, Call, Category, Line, Mark, Status};
+use arbiter_native::activity::{format_duration, Answer, Ask, Board, Call, Category, Line, Mark, Pending, Shape, Status, Tally};
+use iced::advanced::layout as alayout;
+use iced::advanced::renderer as arenderer;
+use iced::advanced::widget::{self as awidget, Widget};
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, rich_text, scrollable, span};
 
@@ -25,10 +30,56 @@ pub struct LogPane {
     pub follows: Option<String>,
     /// Its link colour, an index into `LINK_COLORS`.
     pub color: u8,
+    /// The one kind of line it shows, or None for all of them.
+    filter: Option<Filter>,
+    /// The turns folded to their prompt line, by `Mark::Prompt` number. Numbers are the
+    /// followed terminal's, so choosing another terminal empties this.
+    folded: Vec<u32>,
+}
+
+impl LogPane {
+    pub fn new(follows: Option<String>, color: u8) -> Self {
+        LogPane { follows, color, filter: None, folded: Vec::new() }
+    }
+
+    /// Whether the filter lets `line` through. A prompt, a turn's end and the like always
+    /// show: they are what the lines are read by.
+    fn shows(&self, line: &Line) -> bool {
+        match (self.filter, line) {
+            (None, _) | (_, Line::Mark { .. }) => true,
+            (Some(f), Line::Call(c)) => f == Filter::Kind(c.category),
+            (Some(f), Line::Pending(_)) => f == Filter::Pending,
+            (Some(f), Line::Thread { .. }) => f == Filter::Kind(Category::Agents),
+        }
+    }
+}
+
+/// What a log can be narrowed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    Kind(Category),
+    /// Questions and permissions the agent waited on.
+    Pending,
+}
+
+impl Filter {
+    fn name(self) -> &'static str {
+        match self {
+            Filter::Kind(c) => c.name(),
+            Filter::Pending => "Pending",
+        }
+    }
+
+    fn color(self) -> iced::Color {
+        match self {
+            Filter::Kind(c) => category_color(c),
+            Filter::Pending => AMBER,
+        }
+    }
 }
 
 /// A small menu a header button opens at the click: where a terminal's log opens, or
-/// which terminal a log follows.
+/// what a log shows and which terminal it follows.
 pub struct Popup {
     pane: pane_grid::Pane,
     kind: PopupKind,
@@ -39,16 +90,16 @@ pub struct Popup {
 enum PopupKind {
     /// For a terminal pane: the side its log opens on.
     Place,
-    /// For a log pane: the terminal it follows.
-    Follow,
+    /// For a log pane: its filter and the terminal it follows, side by side.
+    Menu,
 }
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     /// Ask where to open a log for this terminal pane (its header button).
     Choose(pane_grid::Pane),
-    /// List the terminals this log pane can follow (its header button).
-    FollowMenu(pane_grid::Pane),
+    /// Open this log pane's menu: what it shows, which terminal it follows.
+    Menu(pane_grid::Pane),
     ClosePopup,
     /// Open a log on that side of this terminal pane of the active workspace, or show
     /// the one it has.
@@ -58,6 +109,10 @@ pub enum Msg {
     OpenFocused,
     /// Make this log pane follow the terminal with that `history_id`.
     Follow(pane_grid::Pane, String),
+    /// Show only this kind of line in this log pane, or everything.
+    SetFilter(pane_grid::Pane, Option<Filter>),
+    /// Fold or unfold this log pane's turn with that number.
+    Fold(pane_grid::Pane, u32),
     /// Go to a pane, in whichever workspace it is.
     Show(usize, pane_grid::Pane),
 }
@@ -74,6 +129,15 @@ pub const LINK_COLORS: [iced::Color; 6] = [
     rgb(0xb5, 0xe5, 0x50), // lime
     rgb(0xfb, 0x71, 0x85), // rose
     rgb(0xe3, 0xc2, 0x8d), // sand
+];
+
+/// A sub-agent thread's colour, by its slot: shades of the agents' violet, so a thread
+/// still reads as agent work, apart enough to tell two side by side.
+const THREAD_COLORS: [iced::Color; 4] = [
+    rgb(0xa3, 0x71, 0xf7), // violet, the agents' own
+    rgb(0xe8, 0x79, 0xf9), // orchid
+    rgb(0x7c, 0x8c, 0xff), // periwinkle
+    rgb(0xd2, 0xa8, 0xff), // lavender
 ];
 
 const fn rgb(r: u8, g: u8, b: u8) -> iced::Color {
@@ -93,12 +157,30 @@ const TEXT_SIZE: f32 = 12.0;
 const LINE_H: f32 = 18.0;
 /// The verb column, in characters: the longest verb (`handback`, `schedule`) and a space.
 const VERB_W: usize = 9;
+/// The timeline column: its width, the height of a bar in it, and the room either side.
+const BAR_W: f32 = 72.0;
+const BAR_H: f32 = 6.0;
+const BAR_PAD: f32 = 8.0;
+/// The time column, right-aligned: room for `⠋ 10m05s` in the 12 px mono font.
+const TIME_W: f32 = 60.0;
+/// Pane widths under which the timeline column, then the sparkline, are left out.
+const BARS_MIN: f32 = 380.0;
+const SPARK_MIN: f32 = 260.0;
+/// The spinner beside a running call, and how long each frame shows. It moves only with
+/// the redraws a working agent's tick already makes.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const SPIN_MS: u64 = 90;
+/// The sparkline: calls per minute over the last this many minutes.
+const SPARK_MINUTES: usize = 12;
+const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 // Nerd Font codepoints (Font Awesome, Devicons, Material Design ranges), each checked
 // present in the bundled font.
 mod glyph {
     pub const USER: char = '\u{F007}';
     pub const PROMPT: char = '\u{F054}';
+    pub const CARET_RIGHT: char = '\u{F0DA}';
+    pub const CARET_DOWN: char = '\u{F0D7}';
     pub const FILE: char = '\u{F016}';
     pub const PENCIL: char = '\u{F040}';
     pub const SEARCH: char = '\u{F002}';
@@ -131,6 +213,7 @@ mod glyph {
     pub const MAGIC: char = '\u{F0D0}';
     pub const BOLT: char = '\u{F0E7}';
     pub const QUESTION: char = '\u{F059}';
+    pub const HAND: char = '\u{F256}';
     pub const MAP: char = '\u{F279}';
     pub const LIST: char = '\u{F0CA}';
     pub const BELL: char = '\u{F0F3}';
@@ -147,6 +230,10 @@ pub const ICON: &str = "M3,5H5V7H3Z M7,5H21V7H7Z M3,11H5V13H3Z M7,11H21V13H7Z M3
 
 pub fn link_color(i: u8) -> iced::Color {
     LINK_COLORS[i as usize % LINK_COLORS.len()]
+}
+
+fn thread_color(slot: u8) -> iced::Color {
+    THREAD_COLORS[slot as usize % THREAD_COLORS.len()]
 }
 
 /// A category's colour, for its lines' icon and verb.
@@ -201,7 +288,7 @@ fn free_color(state: &State) -> u8 {
 pub fn update(state: &mut State, msg: Msg) -> Task<Message> {
     match msg {
         Msg::Choose(pane) => popup(state, pane, PopupKind::Place),
-        Msg::FollowMenu(pane) => popup(state, pane, PopupKind::Follow),
+        Msg::Menu(pane) => popup(state, pane, PopupKind::Menu),
         Msg::ClosePopup => state.log_popup = None,
         Msg::OpenAt(pane, side) => {
             state.term_menu = None;
@@ -219,12 +306,31 @@ pub fn update(state: &mut State, msg: Msg) -> Task<Message> {
             // means one terminal.
             let color = logs_of(state, &hid).first().map(|&(_, _, c)| c);
             if let Some(l) = state.active_mut().panes.get_mut(pane).and_then(|d| d.log_mut()) {
+                if l.follows.as_deref() != Some(hid.as_str()) {
+                    l.folded.clear();
+                }
                 l.follows = Some(hid);
                 if let Some(c) = color {
                     l.color = c;
                 }
             }
             save_session(state);
+        }
+        Msg::SetFilter(pane, filter) => {
+            state.log_popup = None;
+            if let Some(l) = state.active_mut().panes.get_mut(pane).and_then(|d| d.log_mut()) {
+                l.filter = filter;
+            }
+        }
+        Msg::Fold(pane, turn) => {
+            if let Some(l) = state.active_mut().panes.get_mut(pane).and_then(|d| d.log_mut()) {
+                match l.folded.iter().position(|&t| t == turn) {
+                    Some(i) => {
+                        l.folded.remove(i);
+                    }
+                    None => l.folded.push(turn),
+                }
+            }
         }
         Msg::Show(wi, pane) => {
             if state.workspaces.get(wi).is_some_and(|ws| ws.panes.get(pane).is_some()) {
@@ -263,7 +369,7 @@ fn open(state: &mut State, pane: pane_grid::Pane, side: pane_grid::Direction) {
     }
     let color = free_color(state);
     let data = PaneData {
-        body: PaneBody::Log(LogPane { follows: Some(hid), color }),
+        body: PaneBody::Log(LogPane::new(Some(hid), color)),
         name: "Activity log".to_string(),
         shell: ShellKind::PowerShell,
         history_id: new_history_id(),
@@ -303,8 +409,12 @@ fn popup(state: &mut State, pane: pane_grid::Pane, kind: PopupKind) {
     state.log_popup = Some(Popup { pane, kind, x: at.x, y: at.y + 8.0 });
 }
 
-/// A header button's menu, under the click: the place row alone, or the terminals to
-/// follow, as wide as the longest of them needs, whatever the pane's width.
+/// The filter column's width.
+const SHOW_W: f32 = 170.0;
+
+/// A header button's menu, under the click: the place row alone, or a log's filters with
+/// the terminals it can follow beside them, the second column as wide as its longest
+/// entry needs, whatever the pane's width.
 pub fn popup_view(state: &State, p: &Popup) -> Element<'static, Message> {
     let close = Message::ActivityLog(Msg::ClosePopup);
     match p.kind {
@@ -312,34 +422,84 @@ pub fn popup_view(state: &State, p: &Popup) -> Element<'static, Message> {
             let items = column![place_row(p.pane)].padding([4, 0]);
             context_menu_card(items, 260.0, 40.0, p.x - 130.0, p.y, state.main_size, close)
         }
-        PopupKind::Follow => {
-            let follows = state.active().panes.get(p.pane).and_then(|d| d.log()).and_then(|l| l.follows.clone());
+        PopupKind::Menu => {
+            let log = state.active().panes.get(p.pane).and_then(|d| d.log());
+            let follows = log.and_then(|l| l.follows.clone());
+            let filter = log.and_then(|l| l.filter);
+            let board = follows
+                .as_deref()
+                .and_then(|hid| terminal_by_hid(state, hid))
+                .and_then(|(_, _, d)| d.term())
+                .map(|s| s.activity());
+
+            let mut show = column![menu_heading("Show")];
+            let (counts, pending) = board.as_ref().map_or(([0u32; Category::ALL.len()], 0), counts);
+            let total = counts.iter().sum::<u32>() + pending;
+            show = show.push(filter_row(p.pane, None, "Everything", None, total, filter.is_none()));
+            for c in Category::ALL {
+                let n = counts[c.index()];
+                if n > 0 || filter == Some(Filter::Kind(c)) {
+                    let f = Filter::Kind(c);
+                    show = show.push(filter_row(p.pane, Some(f), f.name(), Some(f.color()), n, filter == Some(f)));
+                }
+            }
+            if pending > 0 || filter == Some(Filter::Pending) {
+                let f = Filter::Pending;
+                show = show.push(filter_row(p.pane, Some(f), f.name(), Some(f.color()), pending, filter == Some(f)));
+            }
+            let show_rows = 1 + Category::ALL.iter().filter(|c| counts[c.index()] > 0).count() + usize::from(pending > 0);
+
             let options = choices(state, state.active);
             let longest = options.iter().map(|c| c.label.chars().count()).max().unwrap_or(0);
-            let width = (longest as f32 * 7.0 + 64.0).clamp(200.0, 440.0);
-            let mut items = column![container(text("Follow a terminal").size(11).color(TXT_MUTED)).padding([4, 12])]
-                .spacing(0)
-                .padding([4, 0]);
+            let follow_w = (longest as f32 * 7.0 + 64.0).clamp(200.0, 440.0);
+            let mut follow = column![menu_heading("Follow")];
             for c in &options {
                 let current = follows.as_deref() == Some(c.hid.as_str());
-                items = items.push(follow_row(p.pane, c, current));
+                follow = follow.push(follow_row(p.pane, c, current));
             }
             if options.is_empty() {
-                items = items.push(container(text("No terminal to follow").size(12).color(TXT_MUTED)).padding([6, 12]));
+                follow = follow.push(container(text("No terminal to follow").size(12).color(TXT_MUTED)).padding([6, 12]));
             }
-            let est = 32.0 + 28.0 * options.len().max(1) as f32;
+            let cols = row![show.width(Length::Fixed(SHOW_W)), Space::with_width(1), follow.width(Length::Fixed(follow_w))];
+            // A layer over the columns, which size the stack, so the rule is as tall as
+            // the taller one. In the row itself a Fill height made the menu fill the window.
+            let rule = container(Space::new(1, 1)).width(Length::Fixed(1.0)).height(Length::Fill).style(|_: &iced::Theme| {
+                container::Style { background: Some(iced::Background::Color(white_a(0.08))), ..Default::default() }
+            });
+            let divider = container(rule).padding(iced::Padding { left: SHOW_W, ..Default::default() });
+            let width = SHOW_W + 1.0 + follow_w;
+            let items = column![iced::widget::stack![cols, divider]].padding([4, 0]);
+            let est = 32.0 + 28.0 * show_rows.max(options.len().max(1)) as f32;
             // Opened from the header's right edge, the menu grows to the left of the click.
             context_menu_card(items, width, est, p.x - width + 24.0, p.y, state.main_size, close)
         }
     }
 }
 
-/// One terminal in the follow menu, checked when it is the one followed.
-fn follow_row(pane: pane_grid::Pane, c: &Choice, current: bool) -> Element<'static, Message> {
+/// Calls in the log by kind of work, and its pending lines: what the filter menu counts.
+fn counts(board: &Board) -> ([u32; Category::ALL.len()], u32) {
+    let mut by_kind = [0u32; Category::ALL.len()];
+    let mut pending = 0;
+    for line in &board.lines {
+        match line {
+            Line::Call(c) => by_kind[c.category.index()] += 1,
+            Line::Pending(_) => pending += 1,
+            _ => {}
+        }
+    }
+    (by_kind, pending)
+}
+
+fn menu_heading(label: &'static str) -> Element<'static, Message> {
+    container(text(label).size(11).color(TXT_MUTED)).padding([4, 12]).into()
+}
+
+/// A menu entry with a check when it is the current choice.
+fn menu_entry(content: Element<'static, Message>, current: bool, msg: Message) -> Element<'static, Message> {
     let mark: Element<'static, Message> =
         if current { cmdi(mdi_path::CHECK_BOLD, 13.0, AZURE) } else { Space::new(13, 13).into() };
-    button(row![mark, text(c.label.clone()).size(12)].spacing(8).align_y(iced::Center))
-        .on_press(Message::ActivityLog(Msg::Follow(pane, c.hid.clone())))
+    button(row![mark, content].spacing(8).align_y(iced::Center))
+        .on_press(msg)
         .width(Length::Fill)
         .padding([6, 12])
         .style(|_t: &iced::Theme, s| {
@@ -351,6 +511,36 @@ fn follow_row(pane: pane_grid::Pane, c: &Choice, current: bool) -> Element<'stat
             }
         })
         .into()
+}
+
+/// One filter in the menu: a swatch in its colour, its name and how many lines it has.
+fn filter_row(
+    pane: pane_grid::Pane,
+    filter: Option<Filter>,
+    label: &'static str,
+    color: Option<iced::Color>,
+    count: u32,
+    current: bool,
+) -> Element<'static, Message> {
+    let swatch: Element<'static, Message> = match color {
+        Some(c) => container(Space::new(8, 8))
+            .style(move |_: &iced::Theme| container::Style {
+                background: Some(iced::Background::Color(c)),
+                border: iced::Border { radius: 2.0.into(), ..Default::default() },
+                ..Default::default()
+            })
+            .into(),
+        None => Space::new(8, 8).into(),
+    };
+    let content = row![swatch, text(label).size(12), horizontal_space(), text(count.to_string()).size(11).font(MONO)]
+        .spacing(8)
+        .align_y(iced::Center);
+    menu_entry(content.into(), current, Message::ActivityLog(Msg::SetFilter(pane, filter)))
+}
+
+/// One terminal in the menu, checked when it is the one followed.
+fn follow_row(pane: pane_grid::Pane, c: &Choice, current: bool) -> Element<'static, Message> {
+    menu_entry(text(c.label.clone()).size(12).into(), current, Message::ActivityLog(Msg::Follow(pane, c.hid.clone())))
 }
 
 // ── Pills ───────────────────────────────────────────────────────────────────────────
@@ -392,34 +582,42 @@ pub fn terminal_pills(state: &State, hid: &str) -> Option<Element<'static, Messa
     Some(r.into())
 }
 
-/// The header button that opens a log for a terminal whose agent runs and that has none.
-pub fn open_button(pane: pane_grid::Pane) -> Element<'static, Message> {
+/// A header button's tooltip, in the app's tooltip style.
+fn tip<'a>(content: impl Into<Element<'a, Message>>, label: &'static str) -> Element<'a, Message> {
     iced::widget::tooltip(
-        button(cmdi(ICON, 14.0, TXT_SECONDARY)).on_press(Message::ActivityLog(Msg::Choose(pane))).padding(2).style(
-            |_t: &iced::Theme, s| button::Style {
-                border: iced::Border {
-                    color: if matches!(s, button::Status::Hovered) { AZURE } else { iced::Color::from_rgb8(0x2c, 0x2c, 0x2c) },
-                    width: 1.0,
-                    radius: 3.0.into(),
-                },
-                ..Default::default()
-            },
-        ),
-        container(text("Open an activity log for this agent (Ctrl+Shift+G opens it to the right)").size(11).color(TXT_SECONDARY))
-            .padding([4, 8])
-            .style(|_: &iced::Theme| container::Style {
-                background: Some(iced::Background::Color(iced::Color::from_rgb8(0x16, 0x1b, 0x22))),
-                border: iced::Border { radius: 4.0.into(), width: 1.0, color: white_a(0.12) },
-                ..Default::default()
-            }),
+        content,
+        container(text(label).size(11).color(TXT_SECONDARY)).padding([4, 8]).style(|_: &iced::Theme| container::Style {
+            background: Some(iced::Background::Color(iced::Color::from_rgb8(0x16, 0x1b, 0x22))),
+            border: iced::Border { radius: 4.0.into(), width: 1.0, color: white_a(0.12) },
+            ..Default::default()
+        }),
         iced::widget::tooltip::Position::Bottom,
     )
     .into()
 }
 
+fn header_button_style(_t: &iced::Theme, s: button::Status) -> button::Style {
+    button::Style {
+        border: iced::Border {
+            color: if matches!(s, button::Status::Hovered) { AZURE } else { iced::Color::from_rgb8(0x2c, 0x2c, 0x2c) },
+            width: 1.0,
+            radius: 3.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// The header button that opens a log for a terminal whose agent runs and that has none.
+pub fn open_button(pane: pane_grid::Pane) -> Element<'static, Message> {
+    tip(
+        button(cmdi(ICON, 14.0, TXT_SECONDARY)).on_press(Message::ActivityLog(Msg::Choose(pane))).padding(2).style(header_button_style),
+        "Open an activity log for this agent (Ctrl+Shift+G opens it to the right)",
+    )
+}
+
 // ── The pane ────────────────────────────────────────────────────────────────────────
 
-/// A terminal a log can follow, as the follow menu lists it.
+/// A terminal a log can follow, as the menu lists it.
 struct Choice {
     hid: String,
     label: String,
@@ -453,8 +651,8 @@ const HEADER_NAME_MIN: f32 = 320.0;
 const HEADER_ICON_MIN: f32 = 240.0;
 
 /// The log pane's header: its name in the middle like a terminal's; on the left the pill
-/// of the terminal it follows; on the right the button that changes which. `width` is
-/// the pane's.
+/// of the terminal it follows; on the right the button of its menu. `width` is the
+/// pane's.
 pub fn header<'a>(
     state: &'a State,
     data: &'a PaneData,
@@ -484,7 +682,7 @@ pub fn header<'a>(
         Some((wi, p, d)) => pill(color, truncate_name(&d.name, pill_chars), Message::ActivityLog(Msg::Show(wi, p))),
         None => text("Not following").size(10).color(TXT_MUTED).into(),
     };
-    let sides = container(row![left, horizontal_space(), follow_button(pane)].align_y(iced::Center))
+    let sides = container(row![left, horizontal_space(), menu_button(pane, log.filter)].align_y(iced::Center))
         .center_y(Length::Fill)
         .padding(iced::Padding { top: 2.0, right: 6.0, bottom: 0.0, left: 6.0 });
     container(iced::widget::stack![center, sides])
@@ -498,41 +696,45 @@ pub fn header<'a>(
         .into()
 }
 
-/// The header button that opens the follow menu: a link and a chevron.
-fn follow_button(pane: pane_grid::Pane) -> Element<'static, Message> {
-    let content = row![cmdi(mdi_path::LINK_VARIANT, 12.0, TXT_SECONDARY), cmdi(mdi_path::CHEVRON_DOWN, 12.0, TXT_MUTED)]
-        .spacing(4)
-        .align_y(iced::Center);
-    button(content)
-        .on_press(Message::ActivityLog(Msg::FollowMenu(pane)))
-        .padding([2, 5])
-        .style(|_t: &iced::Theme, s| button::Style {
-            border: iced::Border {
-                color: if matches!(s, button::Status::Hovered) { AZURE } else { iced::Color::from_rgb8(0x2c, 0x2c, 0x2c) },
-                width: 1.0,
-                radius: 3.0.into(),
-            },
-            ..Default::default()
-        })
-        .into()
+/// The header button of the log's menu: sliders and a chevron, or the filter's name in
+/// its colour while one is set.
+fn menu_button(pane: pane_grid::Pane, filter: Option<Filter>) -> Element<'static, Message> {
+    let lead: Element<'static, Message> = match filter {
+        Some(f) => text(f.name()).size(10).color(f.color()).into(),
+        None => cmdi(mdi_path::TUNE, 12.0, TXT_SECONDARY),
+    };
+    let content = row![lead, cmdi(mdi_path::CHEVRON_DOWN, 12.0, TXT_MUTED)].spacing(4).align_y(iced::Center);
+    tip(
+        button(content).on_press(Message::ActivityLog(Msg::Menu(pane))).padding([2, 5]).style(header_button_style),
+        "What the log shows, and the terminal it follows",
+    )
+}
+
+/// What every line of one drawing shares.
+struct Ctx {
+    pane: pane_grid::Pane,
+    now: u64,
+    /// The local time zone's offset from UTC, in seconds.
+    offset: i64,
+    /// Whether the pane is wide enough for the timeline column.
+    bars: bool,
 }
 
 /// The log pane's body under its header: the lines, newest at the bottom and kept in view
-/// as they arrive, and a status line under them.
-pub fn body<'a>(state: &'a State, log: &LogPane) -> Element<'a, Message> {
+/// as they arrive, and a status line under them. `width` is the pane's.
+pub fn body<'a>(state: &'a State, log: &LogPane, pane: pane_grid::Pane, width: f32) -> Element<'a, Message> {
     let followed = log.follows.as_deref().and_then(|hid| terminal_by_hid(state, hid)).and_then(|(_, _, d)| d.term());
     let Some(session) = followed else {
-        return container(text("Choose a terminal to follow with the picker above.").size(11).font(MONO).color(TXT_MUTED))
+        return container(text("Choose a terminal to follow with the menu above.").size(11).font(MONO).color(TXT_MUTED))
             .center(Length::Fill)
             .into();
     };
     let board = session.activity();
-    let now = now_ms();
-    let offset = local_offset_secs();
+    let ctx = Ctx { pane, now: now_ms(), offset: local_offset_secs(), bars: width >= BARS_MIN };
     let lines: Element<'a, Message> = if board.lines.is_empty() {
         text("Waiting for the agent's first tool call.").size(TEXT_SIZE).font(MONO).color(TXT_MUTED).into()
     } else {
-        column(board.lines.iter().map(|l| line_view(l, now, offset))).into()
+        column(line_views(&board, log, &ctx)).into()
     };
     // Anchored at the end, the offset counts from the newest line: a log at rest sits
     // there and stays there as lines arrive. The anchor belongs to the scrollbar, which
@@ -543,45 +745,94 @@ pub fn body<'a>(state: &'a State, log: &LogPane) -> Element<'a, Message> {
         .height(Length::Fill)
         .direction(scrollable::Direction::Vertical(scrollbar))
         .style(thin_scrollbar_style);
-    column![scroll, hline(), status_line(session, &board)].width(Length::Fill).height(Length::Fill).into()
+    column![scroll, hline(), status_line(session, &board, ctx.now, width >= SPARK_MIN)]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
-/// What the agent is doing now, like a shell's prompt line: its state, what runs, how much
-/// it has done in this conversation.
-fn status_line(session: &Session, board: &Board) -> Element<'static, Message> {
-    let name = session.agent_kind().map_or("agent", |k| k.agent().display_name()).to_lowercase();
+/// The lines to draw: a folded turn as its prompt line alone, the filter applied.
+fn line_views(board: &Board, log: &LogPane, ctx: &Ctx) -> Vec<Element<'static, Message>> {
+    let shapes = board.shape(ctx.now);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < board.lines.len() {
+        let line = &board.lines[i];
+        if let Line::Mark { mark: Mark::Prompt(turn), at_ms } = line {
+            let folded = shapes[i].tally.is_some() && log.folded.contains(turn);
+            out.push(prompt_view(*turn, *at_ms, shapes[i].tally, folded, ctx));
+            i += 1;
+            if folded {
+                while i < board.lines.len()
+                    && !matches!(board.lines[i], Line::Mark { mark: Mark::Prompt(_) | Mark::Conversation, .. })
+                {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if log.shows(line) {
+            // A call waiting on the user's answer has not started, and no tick moves its
+            // time while the agent waits: an hourglass says so, where a count would stop.
+            let asked = matches!(line, Line::Call(c) if c.status == Status::Running && board.asking_about(&c.id));
+            out.push(line_view(line, shapes[i], asked, ctx));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// What the agent is doing now, like a shell's prompt line: its state and how much it
+/// has done in this conversation, with its pace over the last minutes on the right.
+fn status_line(session: &Session, board: &Board, now: u64, spark: bool) -> Element<'static, Message> {
     let (dot, state) = if !session.agent_running() {
         (TXT_MUTED, "not running")
     } else {
         match session.agent_status().lifecycle {
             Lifecycle::Working => (WORKING, "working"),
-            Lifecycle::Attention => (AMBER, "needs you"),
+            Lifecycle::Attention => (AMBER, "pending"),
             _ => (TXT_MUTED, "idle"),
         }
     };
-    let mut parts = vec![state.to_string()];
-    let running = board.running();
-    if running > 0 {
-        parts.push(format!("{running} running"));
-    }
-    match board.subagents.len() {
-        0 => {}
-        1 => parts.push("1 sub-agent".to_string()),
-        n => parts.push(format!("{n} sub-agents")),
-    }
-    parts.push(if board.calls == 1 { "1 call".to_string() } else { format!("{} calls", board.calls) });
+    let calls = if board.calls == 1 { "1 call".to_string() } else { format!("{} calls", board.calls) };
     let mut spans = Vec::from(icon(glyph::DOT, dot));
-    spans.push(sp(format!("{name} "), TXT_PRIMARY));
-    spans.push(sp(parts.join(" \u{00b7} "), TXT_MUTED));
-    container(rich_text(spans).size(11).font(MONO).wrapping(Wrapping::None))
-        .padding([4, 10])
-        .width(Length::Fill)
-        .height(Length::Fixed(24.0))
-        .clip(true)
-        .into()
+    spans.push(sp(state, TXT_PRIMARY));
+    spans.push(sp(format!(" \u{00b7} {calls}"), TXT_MUTED));
+    let left = container(rich_text(spans).size(11).font(MONO).wrapping(Wrapping::None)).width(Length::Fill).clip(true);
+    let mut r = row![left].align_y(iced::Center);
+    if spark {
+        r = r.push(tip(rich_text(sparkline(board, now)).size(11).font(MONO).wrapping(Wrapping::None), "Calls per minute, last 12 minutes"));
+    }
+    container(r).padding([4, 10]).width(Length::Fill).height(Length::Fixed(24.0)).clip(true).into()
 }
 
-/// A span of a log line. Its link type is the app's message, which none of them sends.
+/// Calls per minute over the last `SPARK_MINUTES`, oldest first, as block characters: a
+/// minute with none is the lowest block, dimmed.
+fn sparkline(board: &Board, now: u64) -> Vec<Piece> {
+    let mut bins = [0u32; SPARK_MINUTES];
+    for line in &board.lines {
+        if let Line::Call(c) = line {
+            let age = (now.saturating_sub(c.started_ms) / 60_000) as usize;
+            if age < SPARK_MINUTES {
+                bins[SPARK_MINUTES - 1 - age] += 1;
+            }
+        }
+    }
+    let max = bins.iter().copied().max().unwrap_or(0).max(1) as f32;
+    bins.iter()
+        .map(|&n| {
+            if n == 0 {
+                sp(BLOCKS[0].to_string(), white_a(0.18))
+            } else {
+                let level = ((n as f32 / max) * (BLOCKS.len() - 1) as f32).ceil().clamp(1.0, (BLOCKS.len() - 1) as f32);
+                sp(BLOCKS[level as usize].to_string(), WORKING)
+            }
+        })
+        .collect()
+}
+
+/// A span of a log line. Its link type is the app's message: a file name opens the file,
+/// a prompt line folds its turn.
 type Piece = Span<'static, Message, iced::Font>;
 
 fn sp(content: impl Into<String>, color: iced::Color) -> Piece {
@@ -594,31 +845,136 @@ fn icon(glyph: char, color: iced::Color) -> [Piece; 2] {
     [sp(glyph.to_string(), color).font(ICONS), sp(" ", color)]
 }
 
-/// One line: what happened, left; how long it took, right. Each side is one rich text,
-/// so a long log stays cheap to lay out.
-fn line_view(line: &Line, now: u64, offset: i64) -> Element<'static, Message> {
-    let (at, left, right) = match line {
-        Line::Call(c) => (c.started_ms, call_spans(c), call_time(c, now)),
-        Line::Mark { mark, at_ms } => (*at_ms, mark_spans(*mark), Vec::new()),
-    };
-    let mut spans = vec![sp(format!("{} ", clock(at, offset)), TXT_MUTED)];
-    spans.extend(left);
-    let left = container(rich_text(spans).size(TEXT_SIZE).font(MONO).wrapping(Wrapping::None)).width(Length::Fill).clip(true);
+fn clock_span(at: u64, ctx: &Ctx) -> Piece {
+    sp(format!("{} ", clock(at, ctx.offset)), TXT_MUTED)
+}
+
+/// One line laid out in its columns: what happened, left; its place on its turn's
+/// timeline; how long it took, right. Each side is one rich text, so a long log stays
+/// cheap to lay out. A line with neither of the last two gives the left all the room.
+fn row_view(left: Vec<Piece>, bar: Option<Strip>, right: Option<Vec<Piece>>, ctx: &Ctx) -> Element<'static, Message> {
+    let left = container(rich_text(left).size(TEXT_SIZE).font(MONO).wrapping(Wrapping::None)).width(Length::Fill).clip(true);
     let mut r = row![left].align_y(iced::Center).height(Length::Fixed(LINE_H));
-    if !right.is_empty() {
-        r = r.push(rich_text(right).size(TEXT_SIZE).font(MONO).wrapping(Wrapping::None));
+    let has_bar = ctx.bars && bar.is_some();
+    if ctx.bars && (bar.is_some() || right.is_some()) {
+        let cell: Element<'static, Message> = match bar {
+            Some(b) => b.into(),
+            None => Space::new(BAR_W, LINE_H).into(),
+        };
+        r = r.push(container(cell).padding([0.0, BAR_PAD]));
+    }
+    match right {
+        Some(spans) => {
+            r = r.push(
+                rich_text(spans)
+                    .size(TEXT_SIZE)
+                    .font(MONO)
+                    .wrapping(Wrapping::None)
+                    .width(Length::Fixed(TIME_W))
+                    .align_x(iced::alignment::Horizontal::Right),
+            )
+        }
+        None if has_bar => r = r.push(Space::new(TIME_W, LINE_H)),
+        None => {}
     }
     r.into()
 }
 
-/// A call's icon, verb and label. A sub-agent's calls hang under a guide in the agents'
-/// colour, as its own thread of work.
+fn line_view(line: &Line, shape: Shape, asked: bool, ctx: &Ctx) -> Element<'static, Message> {
+    match line {
+        Line::Call(c) => {
+            let mut left = vec![clock_span(c.started_ms, ctx)];
+            left.extend(call_spans(c));
+            // A call that waited for approval ran at the end of its line, not the start:
+            // its end less Claude's own duration, which leaves the wait out.
+            let took = c.duration(ctx.now);
+            let ran = c.ended_ms.map_or(c.started_ms, |end| end.saturating_sub(took).max(c.started_ms));
+            let bar = shape.timeline.map(|t| Strip::span(t, ran, took, category_color(c.category)));
+            let right = if asked { icon(glyph::HOURGLASS, TXT_MUTED)[..1].to_vec() } else { call_time(c, ctx.now) };
+            row_view(left, bar, Some(right), ctx)
+        }
+        Line::Pending(p) => {
+            let mut left = vec![clock_span(p.started_ms, ctx)];
+            left.extend(pending_spans(p));
+            let bar = shape.timeline.map(|t| Strip::span(t, p.started_ms, p.duration(ctx.now), AMBER));
+            let right = match p.waited_ms {
+                Some(ms) => vec![sp(format_duration(ms), TXT_MUTED)],
+                None => vec![sp("waiting", AMBER)],
+            };
+            row_view(left, bar, Some(right), ctx)
+        }
+        Line::Thread { slot, name, .. } => {
+            let color = thread_color(*slot);
+            let mut left = vec![sp(" ".repeat(9), TXT_MUTED), sp("\u{251c} ", color)];
+            left.extend(icon(glyph::ROBOT, color));
+            if name.is_empty() {
+                left.push(sp("sub-agent", color));
+            } else {
+                left.push(sp(name.clone(), color));
+                left.push(sp(" \u{00b7} sub-agent", TXT_MUTED));
+            }
+            row_view(left, None, None, ctx)
+        }
+        Line::Mark { mark, at_ms } => {
+            let mut left = vec![clock_span(*at_ms, ctx)];
+            left.extend(mark_spans(*mark, shape.tally));
+            let bar = match mark {
+                Mark::Done { waiting: 0, .. } => shape.tally.and_then(|t| Strip::mix(&t)),
+                _ => None,
+            };
+            row_view(left, bar, None, ctx)
+        }
+    }
+}
+
+/// A prompt line. A turn that is over shows a caret that folds it, and folded, what the
+/// whole of it did in place of its lines.
+fn prompt_view(turn: u32, at: u64, tally: Option<Tally>, folded: bool, ctx: &Ctx) -> Element<'static, Message> {
+    let mut left = vec![clock_span(at, ctx)];
+    let Some(t) = tally else {
+        left.extend(icon(glyph::PROMPT, TXT_PRIMARY));
+        left.push(sp(format!("{:<VERB_W$}", "prompt"), TXT_PRIMARY));
+        return row_view(left, None, None, ctx);
+    };
+    let fold = Message::ActivityLog(Msg::Fold(ctx.pane, turn));
+    let caret = if folded { glyph::CARET_RIGHT } else { glyph::CARET_DOWN };
+    left.extend(icon(caret, TXT_PRIMARY).map(|s| s.link(fold.clone())));
+    left.push(sp(format!("{:<VERB_W$}", "prompt"), TXT_PRIMARY).link(fold.clone()));
+    if !folded {
+        return row_view(left, None, None, ctx);
+    }
+    left.extend(tally_spans(&t, "").into_iter().map(|s| s.link(fold.clone())));
+    row_view(left, Strip::mix(&t), None, ctx)
+}
+
+/// What a turn did: `in 1m12s · 9 calls · 2 files +85 −3`, after `lead`.
+fn tally_spans(t: &Tally, lead: &str) -> Vec<Piece> {
+    let mut parts = Vec::new();
+    if let Some(ms) = t.took_ms {
+        parts.push(format!("{lead}{}", format_duration(ms)));
+    }
+    parts.push(if t.calls == 1 { "1 call".to_string() } else { format!("{} calls", t.calls) });
+    if t.files > 0 {
+        parts.push(if t.files == 1 { "1 file".to_string() } else { format!("{} files", t.files) });
+    }
+    let mut out = vec![sp(parts.join(" \u{00b7} "), TXT_SECONDARY)];
+    if t.files > 0 {
+        out.push(sp(format!(" +{}", t.added), DONE));
+        out.push(sp(format!(" \u{2212}{}", t.removed), FAILED));
+    }
+    out
+}
+
+/// The guide a sub-agent's line hangs under, in its thread's colour.
+fn guide(thread: Option<u8>) -> Option<Piece> {
+    thread.map(|slot| sp("\u{2502} ", iced::Color { a: 0.7, ..thread_color(slot) }))
+}
+
+/// A call's icon, verb and label. A file's name opens it in the editor.
 fn call_spans(c: &Call) -> Vec<Piece> {
     let color = category_color(c.category);
     let mut out = Vec::new();
-    if c.sub {
-        out.push(sp("\u{2502} ", iced::Color { a: 0.6, ..category_color(Category::Agents) }));
-    }
+    out.extend(guide(c.thread));
     out.extend(icon(call_icon(c), color));
     out.push(sp(format!("{:<VERB_W$}", c.verb), color));
     let label_color = match c.status {
@@ -626,48 +982,84 @@ fn call_spans(c: &Call) -> Vec<Piece> {
         Status::Failed => FAILED,
         Status::Ok | Status::Stopped => TXT_SECONDARY,
     };
-    out.push(sp(c.label.clone(), label_color));
+    let label = sp(c.label.clone(), label_color);
+    out.push(match &c.path {
+        Some(path) => label.link(Message::Files(files_pane::Msg::EditorOpen(std::path::PathBuf::from(path)))),
+        None => label,
+    });
     out
 }
 
-/// How long a call took, or has taken so far, with a mark for one still running, failed
-/// or stopped.
+/// What the agent waited on, and how it was answered.
+fn pending_spans(p: &Pending) -> Vec<Piece> {
+    let mut out = Vec::new();
+    out.extend(guide(p.thread));
+    let (glyph, what) = match p.ask {
+        Ask::Question => (glyph::QUESTION, "question".to_string()),
+        Ask::Plan => (glyph::MAP, "plan".to_string()),
+        Ask::Approval if p.label.is_empty() => (glyph::HAND, "approval".to_string()),
+        Ask::Approval => (glyph::HAND, format!("approval \u{00b7} {}", p.label)),
+    };
+    out.extend(icon(glyph, AMBER));
+    out.push(sp(format!("{:<VERB_W$}", "pending"), AMBER));
+    out.push(sp(what, if p.answer.is_none() { TXT_PRIMARY } else { TXT_SECONDARY }));
+    if let Some(word) = p.outcome() {
+        out.push(sp(" \u{00b7} ", TXT_MUTED));
+        out.push(sp(word, if p.answer == Some(Answer::Yes) { DONE } else { FAILED }));
+    }
+    out
+}
+
+/// How long a call took, or has taken so far: a spinner beside one still running, a mark
+/// beside one that failed or was stopped.
 fn call_time(c: &Call, now: u64) -> Vec<Piece> {
     let took = format_duration(c.duration(now));
-    let (mark, color) = match c.status {
-        Status::Running => (Some(glyph::HOURGLASS), category_color(c.category)),
-        Status::Failed => (Some(glyph::CROSS), FAILED),
-        Status::Stopped => (Some(glyph::STOP), TXT_MUTED),
-        Status::Ok => (None, TXT_MUTED),
-    };
-    let mut out = Vec::new();
-    if let Some(m) = mark {
-        out.extend(icon(m, color));
+    match c.status {
+        Status::Running => {
+            let color = category_color(c.category);
+            let frame = SPINNER[((now / SPIN_MS) % SPINNER.len() as u64) as usize];
+            vec![sp(format!("{frame} "), color), sp(took, color)]
+        }
+        Status::Failed => {
+            let mut out = Vec::from(icon(glyph::CROSS, FAILED));
+            out.push(sp(took, FAILED));
+            out
+        }
+        Status::Stopped => {
+            let mut out = Vec::from(icon(glyph::STOP, TXT_MUTED));
+            out.push(sp(took, TXT_MUTED));
+            out
+        }
+        Status::Ok => vec![sp(took, TXT_MUTED)],
     }
-    out.push(sp(took, color));
-    out
 }
 
-fn mark_spans(mark: Mark) -> Vec<Piece> {
+fn mark_spans(mark: Mark, tally: Option<Tally>) -> Vec<Piece> {
     let agents = category_color(Category::Agents);
-    let (glyph, color, verb, label) = match mark {
-        Mark::Prompt => (glyph::PROMPT, TXT_PRIMARY, "prompt", String::new()),
-        Mark::Report => (glyph::REPLY, agents, "report", "a sub-agent reported back".to_string()),
-        Mark::Done { waiting: 0, took_ms } => {
-            (glyph::CHECK, DONE, "done", took_ms.map_or_else(String::new, |ms| format!("in {}", format_duration(ms))))
-        }
-        Mark::Done { waiting, .. } => (
-            glyph::HOURGLASS,
-            agents,
-            "paused",
-            format!("waiting on {waiting} sub-agent{}", if waiting == 1 { "" } else { "s" }),
-        ),
-        Mark::Interrupted => (glyph::STOP, AMBER, "stopped", "interrupted".to_string()),
-        Mark::Conversation => (glyph::COMMENT, TXT_MUTED, "session", "new conversation".to_string()),
+    let (glyph, color, verb) = match mark {
+        Mark::Prompt(_) => (glyph::PROMPT, TXT_PRIMARY, "prompt"),
+        Mark::Report => (glyph::REPLY, agents, "report"),
+        Mark::Done { waiting: 0, .. } => (glyph::CHECK, DONE, "done"),
+        Mark::Done { .. } => (glyph::HOURGLASS, agents, "paused"),
+        Mark::Interrupted => (glyph::STOP, AMBER, "stopped"),
+        Mark::Conversation => (glyph::COMMENT, TXT_MUTED, "session"),
     };
     let mut out = Vec::from(icon(glyph, color));
     out.push(sp(format!("{verb:<VERB_W$}"), color));
-    out.push(sp(label, TXT_SECONDARY));
+    match mark {
+        Mark::Done { waiting: 0, took_ms } => match tally {
+            Some(t) => out.extend(tally_spans(&Tally { took_ms, ..t }, "in ")),
+            None => out.push(sp(took_ms.map_or_else(String::new, |ms| format!("in {}", format_duration(ms))), TXT_SECONDARY)),
+        },
+        Mark::Done { waiting, .. } => out.push(sp(
+            format!("waiting on {waiting} sub-agent{}", if waiting == 1 { "" } else { "s" }),
+            TXT_SECONDARY,
+        )),
+        Mark::Report => out.push(sp("a sub-agent reported back", TXT_SECONDARY)),
+        Mark::Interrupted => out.push(sp("interrupted", TXT_SECONDARY)),
+        Mark::Conversation => out.push(sp("new conversation", TXT_SECONDARY)),
+        Mark::Prompt(_) => {}
+    }
     out
 }
 
@@ -722,6 +1114,94 @@ fn command_icon(label: &str, category: Category) -> char {
         _ => TERMINAL,
     }
 }
+
+// ── The timeline column ─────────────────────────────────────────────────────────────
+
+/// A thin strip of coloured segments, centred on its line: a call's place on its turn's
+/// timeline over a faint track, or a turn's calls by kind of work. Drawn as quads, with
+/// no text to lay out.
+struct Strip {
+    /// Each segment's start and end as fractions of the width, and its colour.
+    segments: Vec<(f32, f32, iced::Color)>,
+    track: bool,
+}
+
+impl Strip {
+    /// From `start` for `dur` on the timeline `(t0, t1)`.
+    fn span((t0, t1): (u64, u64), start: u64, dur: u64, color: iced::Color) -> Self {
+        let len = t1.saturating_sub(t0).max(1) as f32;
+        let from = start.saturating_sub(t0) as f32 / len;
+        let to = (start + dur).saturating_sub(t0) as f32 / len;
+        Strip { segments: vec![(from, to, color)], track: true }
+    }
+
+    /// A turn's calls by kind of work, each kind as wide as its share. None for a turn
+    /// that made none.
+    fn mix(t: &Tally) -> Option<Self> {
+        let total: u32 = t.mix.iter().map(|&n| u32::from(n)).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut at = 0u32;
+        let mut segments = Vec::new();
+        for c in Category::ALL {
+            let n = u32::from(t.mix[c.index()]);
+            if n > 0 {
+                segments.push((at as f32 / total as f32, (at + n) as f32 / total as f32, category_color(c)));
+                at += n;
+            }
+        }
+        Some(Strip { segments, track: false })
+    }
+}
+
+impl<M, Theme, R: arenderer::Renderer> Widget<M, Theme, R> for Strip {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fixed(BAR_W), Length::Fixed(LINE_H))
+    }
+
+    fn layout(&self, _tree: &mut awidget::Tree, _renderer: &R, _limits: &alayout::Limits) -> alayout::Node {
+        alayout::Node::new(iced::Size::new(BAR_W, LINE_H))
+    }
+
+    fn draw(
+        &self,
+        _tree: &awidget::Tree,
+        renderer: &mut R,
+        _theme: &Theme,
+        _style: &arenderer::Style,
+        layout: alayout::Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        _viewport: &iced::Rectangle,
+    ) {
+        let b = layout.bounds();
+        let y = (b.y + (b.height - BAR_H) / 2.0).round();
+        let quad = |x: f32, width: f32, radius: f32| arenderer::Quad {
+            bounds: iced::Rectangle { x, y, width, height: BAR_H },
+            border: iced::Border { radius: radius.into(), ..Default::default() },
+            ..Default::default()
+        };
+        if self.track {
+            renderer.fill_quad(quad(b.x, b.width, BAR_H / 2.0), white_a(0.06));
+        }
+        // A timeline bar is a pill; the pieces of a mix touch, so only slightly rounded.
+        let radius = if self.track { BAR_H / 2.0 } else { 1.0 };
+        for &(from, to, color) in &self.segments {
+            // Never thinner than 2 px, so a call too short to see still shows where it ran.
+            let x1 = b.x + to.clamp(0.0, 1.0) * b.width;
+            let x0 = (b.x + from.clamp(0.0, 1.0) * b.width).min(x1 - 2.0).max(b.x);
+            renderer.fill_quad(quad(x0, (x1 - x0).max(2.0), radius), color);
+        }
+    }
+}
+
+impl<'a, M: 'a, Theme: 'a, R: arenderer::Renderer + 'a> From<Strip> for Element<'a, M, Theme, R> {
+    fn from(s: Strip) -> Self {
+        Element::new(s)
+    }
+}
+
+// ── Time ────────────────────────────────────────────────────────────────────────────
 
 /// `HH:MM:SS` of a moment in milliseconds since the epoch, `offset` seconds from UTC.
 fn clock(ms: u64, offset: i64) -> String {

@@ -103,7 +103,13 @@ pub(crate) fn apply_lines(h: &Arc<AgentHandle>, text: &str) {
             continue;
         }
         h.apply(kind, session.as_deref(), &event);
-        redraw |= matches!(event, AgentEvent::ToolStarted { .. } | AgentEvent::ToolEnded { .. });
+        redraw |= matches!(
+            event,
+            AgentEvent::ToolStarted { .. }
+                | AgentEvent::ToolEnded { .. }
+                | AgentEvent::PermissionAsked { .. }
+                | AgentEvent::SubagentStarted { .. }
+        );
         if matches!(event, AgentEvent::SessionBound { .. }) {
             if let Some(slot) = h.start_slot.get() {
                 slot.release();

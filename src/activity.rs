@@ -5,7 +5,9 @@
 //! What it keeps is names, never content: a file's last two path components, a command's
 //! name (and a subcommand from a fixed list), a host, a server and tool name. The
 //! classification runs in the hook process (`agent::claude`), so a tool's input (a file
-//! being written, a command line) never reaches the event log at all.
+//! being written, a command line) never reaches the event log at all. Two things beside
+//! names: a file tool's whole path, so the log can open the file, and how many lines an
+//! edit added and removed, counted in the hook process from the agent's own diff.
 
 use std::collections::VecDeque;
 
@@ -13,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The kind of work a call is; its log line takes a colour and an icon from it. The serde
-/// names are the event log's.
+/// names are the event log's. The order is `Category::ALL`'s, which `index` relies on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Category {
@@ -28,6 +30,39 @@ pub enum Category {
     Tools,
     Skills,
     Agents,
+}
+
+impl Category {
+    pub const ALL: [Category; 9] = [
+        Category::You,
+        Category::Memory,
+        Category::Files,
+        Category::Shell,
+        Category::Web,
+        Category::Browser,
+        Category::Tools,
+        Category::Skills,
+        Category::Agents,
+    ];
+
+    /// Its place in `ALL`.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::You => "You",
+            Category::Memory => "Memory",
+            Category::Files => "Files",
+            Category::Shell => "Shell",
+            Category::Web => "Web",
+            Category::Browser => "Browser",
+            Category::Tools => "Tools",
+            Category::Skills => "Skills",
+            Category::Agents => "Agents",
+        }
+    }
 }
 
 /// How a call stands.
@@ -50,8 +85,10 @@ pub struct Call {
     /// What it does, in a word (see `Classified::verb`).
     pub verb: String,
     pub label: String,
-    /// Made by a sub-agent rather than the main loop.
-    pub sub: bool,
+    /// The file a file tool worked on, whole (see `Classified::path`).
+    pub path: Option<String>,
+    /// The sub-agent thread it belongs to (`Line::Thread::slot`); None for the main loop.
+    pub thread: Option<u8>,
     pub started_ms: u64,
     pub ended_ms: Option<u64>,
     /// How long the call ran, as the agent measured it (Claude's `duration_ms`). The two
@@ -59,6 +96,8 @@ pub struct Call {
     /// log's batching can put in the same moment.
     pub took_ms: Option<u64>,
     pub status: Status,
+    /// Lines added and removed, for a call that changed a file (see `changed_lines`).
+    pub lines: Option<(u32, u32)>,
 }
 
 impl Call {
@@ -69,11 +108,73 @@ impl Call {
     }
 }
 
+/// What the agent stopped to ask the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    Question,
+    /// A plan to approve.
+    Plan,
+    /// Permission for a call.
+    Approval,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Yes,
+    No,
+}
+
+/// The agent waiting on the user: a question, a plan, a permission. Claude starts the
+/// call first and then asks, so the call is already in the log; but the two hooks race,
+/// and the call can also turn up just after.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub ask: Ask,
+    /// What it asked about: an approval's call label, empty otherwise.
+    pub label: String,
+    /// The call it is about, by id, once known.
+    call: Option<String>,
+    /// That call as classified, to know it by while `call` is unknown.
+    about: (Category, String, String),
+    pub thread: Option<u8>,
+    pub started_ms: u64,
+    /// How long it waited for the user, once answered.
+    pub waited_ms: Option<u64>,
+    pub answer: Option<Answer>,
+}
+
+impl Pending {
+    /// The answer in a word, or None while it waits.
+    pub fn outcome(&self) -> Option<&'static str> {
+        Some(match (self.ask, self.answer?) {
+            (Ask::Question, Answer::Yes) => "answered",
+            (Ask::Question, Answer::No) => "dismissed",
+            (Ask::Plan, Answer::Yes) => "approved",
+            (Ask::Plan, Answer::No) => "rejected",
+            (Ask::Approval, Answer::Yes) => "allowed",
+            (Ask::Approval, Answer::No) => "denied",
+        })
+    }
+
+    /// How long it waited, or has waited so far at `now`.
+    pub fn duration(&self, now: u64) -> u64 {
+        self.waited_ms.unwrap_or_else(|| now.saturating_sub(self.started_ms))
+    }
+
+    fn answer(&mut self, answer: Answer, waited_ms: u64) {
+        if self.answer.is_none() {
+            self.answer = Some(answer);
+            self.waited_ms = Some(waited_ms);
+        }
+    }
+}
+
 /// A line of the log that is not a tool call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
-    /// The user sent a prompt.
-    Prompt,
+    /// The user sent a prompt, which starts turn number `.0` (counted per log, so a log
+    /// can fold a turn by it).
+    Prompt(u32),
     /// The agent was woken by work it left running (a sub-agent's report).
     Report,
     /// A turn ended, `took_ms` after the prompt or report that started it when that is
@@ -89,12 +190,18 @@ pub enum Mark {
 pub enum Line {
     Call(Call),
     Mark { mark: Mark, at_ms: u64 },
+    Pending(Pending),
+    /// A sub-agent started: its calls hang under this line. `slot` tells its threads
+    /// apart (the UI gives each a colour); `name` is its type, empty when unknown.
+    Thread { slot: u8, name: String, at_ms: u64 },
 }
 
 /// Lines kept per pane.
 const KEEP: usize = 400;
 /// Ends that may arrive before their starts (the hooks run async, so two processes race).
 const EARLY_ENDS: usize = 32;
+/// Sub-agents remembered by id, for the thread their late calls belong to.
+const THREADS: usize = 64;
 
 /// What one pane's agent has been doing, across its conversations.
 #[derive(Clone, Debug, Default)]
@@ -109,6 +216,12 @@ pub struct Board {
     session: Option<String>,
     /// When the turn now running started, at its prompt or report (0 = none).
     turn_ms: u64,
+    /// Prompts so far, which number the turns (`Mark::Prompt`). Never reset, so a
+    /// number means one turn for as long as the log lives.
+    turns: u32,
+    /// Sub-agents seen, by the agent's id, with their thread's slot; oldest first.
+    threads: Vec<(String, u8)>,
+    next_slot: u8,
     early_ends: Vec<EarlyEnd>,
 }
 
@@ -118,7 +231,34 @@ struct EarlyEnd {
     id: String,
     status: Status,
     took_ms: Option<u64>,
+    lines: Option<(u32, u32)>,
     at: u64,
+}
+
+/// What a turn did, for its done line and, folded, its prompt line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub calls: u32,
+    /// Files it changed.
+    pub files: u32,
+    pub added: u32,
+    pub removed: u32,
+    /// Its calls by kind of work, indexed by `Category::index`.
+    pub mix: [u16; Category::ALL.len()],
+    /// From its prompt (or report) to its end, when known.
+    pub took_ms: Option<u64>,
+}
+
+/// What a line needs from the lines around it to be drawn (see `Board::shape`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shape {
+    /// For a call or a pending line: the timeline of the turn it sits in, as when the
+    /// turn began and when it ended, or how far it has got.
+    pub timeline: Option<(u64, u64)>,
+    /// For a done line: what its turn did. For a prompt line: what everything up to the
+    /// next prompt did, once all of it is over; None while it is not, which is also what
+    /// says a turn cannot be folded yet.
+    pub tally: Option<Tally>,
 }
 
 impl Board {
@@ -131,18 +271,32 @@ impl Board {
         self.session = Some(session.to_string());
         self.calls = 0;
         self.subagents.clear();
+        self.threads.clear();
         self.turn_ms = 0;
         self.mark(Mark::Conversation, now);
     }
 
-    pub fn tool_started(&mut self, id: &str, c: Classified, sub: bool, now: u64) {
-        if self.call_mut(id).is_some() {
+    /// A call began. `sub` is the sub-agent that made it, by the agent's id.
+    pub fn tool_started(&mut self, id: &str, c: Classified, sub: Option<&str>, now: u64) {
+        if self.call_mut(id).is_some() || self.pending_of(id).is_some() {
             return;
         }
+        let thread = sub.map(|s| self.thread(s, "", now));
         let early = self.early_ends.iter().position(|e| e.id == id).map(|i| self.early_ends.remove(i));
-        let (status, ended_ms, took_ms) = match early {
-            Some(e) => (e.status, Some(e.at.max(now)), e.took_ms),
-            None => (Status::Running, None, None),
+        // The agent asked about this call before its start reached the log.
+        if let Some(p) = self.unpaired_pending(&c) {
+            p.call = Some(id.to_string());
+            // A question or a plan is its pending line, not a call.
+            if matches!(p.ask, Ask::Question | Ask::Plan) {
+                if let Some(e) = early {
+                    self.tool_ended(id, e.status, e.took_ms, e.lines, e.at.max(now));
+                }
+                return;
+            }
+        }
+        let (status, ended_ms, took_ms, lines) = match &early {
+            Some(e) => (e.status, Some(e.at.max(now)), e.took_ms, e.lines),
+            None => (Status::Running, None, None, None),
         };
         self.calls += 1;
         self.push(Line::Call(Call {
@@ -150,25 +304,38 @@ impl Board {
             category: c.category,
             verb: c.verb,
             label: c.label,
-            sub,
+            path: c.path,
+            thread,
             started_ms: now,
             ended_ms,
             took_ms,
             status,
+            lines,
         }));
+        if let Some(e) = early {
+            self.resolve_pending(id, e.status, e.took_ms, e.at.max(now));
+        }
     }
 
-    /// A call ended; `took_ms` is how long it ran by the agent's own measure, if it said.
-    pub fn tool_ended(&mut self, id: &str, status: Status, took_ms: Option<u64>, now: u64) {
+    /// A call ended; `took_ms` is how long it ran by the agent's own measure, if it said,
+    /// and `lines` what it changed in a file.
+    pub fn tool_ended(&mut self, id: &str, status: Status, took_ms: Option<u64>, lines: Option<(u32, u32)>, now: u64) {
+        if self.pending_of(id).is_some() {
+            self.resolve_pending(id, status, took_ms, now);
+            if self.call_mut(id).is_none() {
+                return;
+            }
+        }
         match self.call_mut(id) {
             Some(c) if c.status == Status::Running => {
                 c.status = status;
                 c.ended_ms = Some(now);
                 c.took_ms = took_ms;
+                c.lines = lines;
             }
             Some(_) => {}
             None => {
-                self.early_ends.push(EarlyEnd { id: id.to_string(), status, took_ms, at: now });
+                self.early_ends.push(EarlyEnd { id: id.to_string(), status, took_ms, lines, at: now });
                 if self.early_ends.len() > EARLY_ENDS {
                     self.early_ends.remove(0);
                 }
@@ -176,9 +343,79 @@ impl Board {
         }
     }
 
+    /// The agent asked the user about `c`: a question, a plan, or permission for a call
+    /// it has started (or is about to: the two hooks race).
+    pub fn permission_asked(&mut self, c: Classified, now: u64) {
+        let ask = match c.verb.as_str() {
+            "ask" => Ask::Question,
+            "plan" => Ask::Plan,
+            _ => Ask::Approval,
+        };
+        let about = (c.category, c.verb.clone(), c.label.clone());
+        let found = self.lines.iter().rposition(|l| {
+            matches!(l, Line::Call(k) if k.status == Status::Running
+                && (k.category, k.verb.as_str(), k.label.as_str()) == (about.0, about.1.as_str(), about.2.as_str()))
+        });
+        let (call, thread) = match found {
+            Some(i) => match &self.lines[i] {
+                Line::Call(k) => (Some(k.id.clone()), k.thread),
+                _ => (None, None),
+            },
+            None => (None, None),
+        };
+        // A question or a plan is the pending line alone: its call says nothing more.
+        if let (Some(i), Ask::Question | Ask::Plan) = (found, ask) {
+            self.lines.remove(i);
+            self.calls = self.calls.saturating_sub(1);
+        }
+        let label = if ask == Ask::Approval { c.label } else { String::new() };
+        self.push(Line::Pending(Pending {
+            ask,
+            label,
+            call,
+            about,
+            thread,
+            started_ms: now,
+            waited_ms: None,
+            answer: None,
+        }));
+    }
+
+    /// The dialog that asked went away on screen at `at`, not by Esc (which comes first,
+    /// as `user_interrupted`): the user said yes. A "no" picked with Enter is put right
+    /// when the turn ends with the call never run (`turn_ended`).
+    pub fn dialog_closed(&mut self, at: u64) {
+        for line in self.lines.iter_mut() {
+            if let Line::Pending(p) = line {
+                p.answer(Answer::Yes, at.saturating_sub(p.started_ms));
+            }
+        }
+    }
+
+    /// The user pressed Esc or Ctrl+C. A dialog still up was answered no, and the call it
+    /// asked about never ran.
+    pub fn user_interrupted(&mut self, now: u64) {
+        let mut stopped = Vec::new();
+        for line in self.lines.iter_mut() {
+            if let Line::Pending(p) = line {
+                if p.answer.is_none() {
+                    p.answer(Answer::No, now.saturating_sub(p.started_ms));
+                    stopped.extend(p.call.clone());
+                }
+            }
+        }
+        for id in stopped {
+            if let Some(c) = self.call_mut(&id).filter(|c| c.status == Status::Running) {
+                c.status = Status::Stopped;
+                c.ended_ms = Some(now);
+            }
+        }
+    }
+
     pub fn prompt(&mut self, now: u64) {
         self.turn_ms = now;
-        self.mark(Mark::Prompt, now);
+        self.turns += 1;
+        self.mark(Mark::Prompt(self.turns), now);
     }
 
     pub fn report(&mut self, now: u64) {
@@ -186,7 +423,30 @@ impl Board {
         self.mark(Mark::Report, now);
     }
 
+    /// The agent's turn is over. Whatever its main loop still has running never got an
+    /// end: a call the user said no to with Enter (which fires no hook), or one whose end
+    /// was lost. A sub-agent's calls can outlive the turn and are left alone.
     pub fn turn_ended(&mut self, now: u64) {
+        let mut stopped = Vec::new();
+        for line in self.lines.iter_mut() {
+            if let Line::Call(c) = line {
+                if c.status == Status::Running && c.thread.is_none() {
+                    c.status = Status::Stopped;
+                    c.ended_ms = Some(now);
+                    stopped.push(c.id.clone());
+                }
+            }
+        }
+        for line in self.lines.iter_mut() {
+            if let Line::Pending(p) = line {
+                if p.thread.is_none() && p.call.as_ref().is_some_and(|id| stopped.contains(id)) {
+                    p.answer = Some(Answer::No);
+                    p.waited_ms.get_or_insert(now.saturating_sub(p.started_ms));
+                } else if p.thread.is_none() {
+                    p.answer(Answer::No, now.saturating_sub(p.started_ms));
+                }
+            }
+        }
         let took_ms = (self.turn_ms != 0).then(|| now.saturating_sub(self.turn_ms));
         self.turn_ms = 0;
         self.mark(Mark::Done { took_ms, waiting: self.subagents.len() as u32 }, now);
@@ -194,6 +454,7 @@ impl Board {
 
     /// The user stopped the turn: whatever was running is stopped with it.
     pub fn interrupted(&mut self, now: u64) {
+        self.user_interrupted(now);
         for line in self.lines.iter_mut() {
             if let Line::Call(c) = line {
                 if c.status == Status::Running {
@@ -207,9 +468,23 @@ impl Board {
         self.mark(Mark::Interrupted, now);
     }
 
-    pub fn subagent_started(&mut self, id: &str) {
+    /// A sub-agent started; `name` is its type, empty when unknown. Its calls hang under
+    /// a thread line from here.
+    pub fn subagent_started(&mut self, id: &str, name: &str, now: u64) {
         if !self.subagents.iter().any(|s| s == id) {
             self.subagents.push(id.to_string());
+        }
+        let slot = self.thread(id, name, now);
+        // A call of its own may have opened the thread before the start was heard.
+        if !name.is_empty() {
+            for line in self.lines.iter_mut().rev() {
+                if let Line::Thread { slot: s, name: n, .. } = line {
+                    if *s == slot && n.is_empty() {
+                        *n = name.to_string();
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -222,6 +497,11 @@ impl Board {
         self.subagents = ids.to_vec();
     }
 
+    /// Whether the agent is waiting on the user about the call `id`: it has not run yet.
+    pub fn asking_about(&self, id: &str) -> bool {
+        self.lines.iter().any(|l| matches!(l, Line::Pending(p) if p.answer.is_none() && p.call.as_deref() == Some(id)))
+    }
+
     /// Calls running now.
     pub fn running(&self) -> usize {
         self.lines.iter().filter(|l| matches!(l, Line::Call(c) if c.status == Status::Running)).count()
@@ -232,6 +512,133 @@ impl Board {
             Line::Call(c) if c.id == id => Some(c),
             _ => None,
         })
+    }
+
+    /// The pending line about the call `id`.
+    fn pending_of(&mut self, id: &str) -> Option<&mut Pending> {
+        self.lines.iter_mut().rev().find_map(|l| match l {
+            Line::Pending(p) if p.call.as_deref() == Some(id) => Some(p),
+            _ => None,
+        })
+    }
+
+    /// A pending line still waiting to learn its call, asked about one classified as `c`.
+    fn unpaired_pending(&mut self, c: &Classified) -> Option<&mut Pending> {
+        self.lines.iter_mut().rev().find_map(|l| match l {
+            Line::Pending(p)
+                if p.call.is_none() && (p.about.0, p.about.1.as_str(), p.about.2.as_str()) == (c.category, c.verb.as_str(), c.label.as_str()) =>
+            {
+                Some(p)
+            }
+            _ => None,
+        })
+    }
+
+    /// The call `id` ended: if the agent had asked about it and nothing answered yet, the
+    /// call running at all says yes. Its wait is the time to its end less the time it
+    /// ran, which the agent's measure does not include (seen with Claude 2.1.351).
+    fn resolve_pending(&mut self, id: &str, status: Status, took_ms: Option<u64>, now: u64) {
+        let Some(p) = self.pending_of(id) else { return };
+        let answer = match (p.ask, status) {
+            (Ask::Approval, _) | (_, Status::Ok) => Answer::Yes,
+            _ => Answer::No,
+        };
+        let waited = now.saturating_sub(p.started_ms).saturating_sub(took_ms.unwrap_or(0));
+        p.answer(answer, waited);
+    }
+
+    /// The slot of the sub-agent `id`'s thread, opening the thread with a line of its own
+    /// the first time the sub-agent is seen.
+    fn thread(&mut self, id: &str, name: &str, now: u64) -> u8 {
+        if let Some(&(_, slot)) = self.threads.iter().find(|(t, _)| t == id) {
+            return slot;
+        }
+        let slot = self.next_slot;
+        self.next_slot = self.next_slot.wrapping_add(1);
+        self.threads.push((id.to_string(), slot));
+        if self.threads.len() > THREADS {
+            self.threads.remove(0);
+        }
+        self.push(Line::Thread { slot, name: name.to_string(), at_ms: now });
+        slot
+    }
+
+    /// What each line needs from the lines around it, in the order of `lines`: the
+    /// timeline of the turn a call sits in, and what a turn did. A turn runs from a
+    /// prompt or a report to its done line (or, still open, to its latest call); calls
+    /// heard after a turn's end, from a sub-agent left running, make a turn of their own.
+    /// A prompt's tally covers everything to the next prompt, the reports included.
+    pub fn shape(&self, now: u64) -> Vec<Shape> {
+        let mut out = vec![Shape::default(); self.lines.len()];
+        let mut turn = Acc::default();
+        // The prompt whose lines are being counted: its index, its time, what they did,
+        // and whether the last of its turns is over.
+        let mut group: Option<(usize, u64, Acc, bool)> = None;
+        for (i, line) in self.lines.iter().enumerate() {
+            match line {
+                Line::Mark { mark, at_ms } => match mark {
+                    Mark::Prompt(_) | Mark::Report | Mark::Conversation => {
+                        turn.close(None, &mut out);
+                        if !matches!(mark, Mark::Report) {
+                            if let Some(g) = group.take() {
+                                out[g.0].tally = Some(g.2.tally(g.1, None));
+                            }
+                        }
+                        if matches!(mark, Mark::Prompt(_)) {
+                            group = Some((i, *at_ms, Acc::default(), false));
+                        }
+                        if !matches!(mark, Mark::Conversation) {
+                            turn.start = Some(*at_ms);
+                        }
+                    }
+                    Mark::Done { took_ms, waiting } => {
+                        let mut tally = turn.tally(turn.start.unwrap_or(*at_ms), Some(*at_ms));
+                        tally.took_ms = *took_ms;
+                        out[i].tally = Some(tally);
+                        turn.close(Some(*at_ms), &mut out);
+                        if let Some(g) = group.as_mut() {
+                            g.2.end = g.2.end.max(*at_ms);
+                            g.3 = *waiting == 0;
+                        }
+                    }
+                    Mark::Interrupted => {
+                        turn.close(Some(*at_ms), &mut out);
+                        if let Some(g) = group.as_mut() {
+                            g.2.end = g.2.end.max(*at_ms);
+                            g.3 = true;
+                        }
+                    }
+                },
+                Line::Call(c) => {
+                    let end = c.started_ms + c.duration(now);
+                    turn.start.get_or_insert(c.started_ms);
+                    turn.add(i, end, Some(c));
+                    if let Some(g) = group.as_mut() {
+                        g.2.add(i, end, Some(c));
+                        if c.status == Status::Running {
+                            g.3 = false;
+                        }
+                    }
+                }
+                Line::Pending(p) => {
+                    let end = p.started_ms + p.duration(now);
+                    turn.start.get_or_insert(p.started_ms);
+                    turn.add(i, end, None);
+                    if let Some(g) = group.as_mut() {
+                        g.2.end = g.2.end.max(end);
+                        if p.answer.is_none() {
+                            g.3 = false;
+                        }
+                    }
+                }
+                Line::Thread { .. } => {}
+            }
+        }
+        turn.close(None, &mut out);
+        if let Some((i, at, acc, true)) = group {
+            out[i].tally = Some(acc.tally(at, None));
+        }
+        out
     }
 
     fn mark(&mut self, mark: Mark, now: u64) {
@@ -251,6 +658,62 @@ impl Board {
                 }
             }
         }
+    }
+}
+
+/// Lines being gathered into a turn or a prompt's group, for `Board::shape`.
+#[derive(Default)]
+struct Acc {
+    start: Option<u64>,
+    members: Vec<usize>,
+    /// The latest end among them.
+    end: u64,
+    calls: u32,
+    added: u32,
+    removed: u32,
+    files: Vec<String>,
+    mix: [u16; Category::ALL.len()],
+}
+
+impl Acc {
+    fn add(&mut self, i: usize, end: u64, call: Option<&Call>) {
+        self.members.push(i);
+        self.end = self.end.max(end);
+        let Some(c) = call else { return };
+        self.calls += 1;
+        self.mix[c.category.index()] = self.mix[c.category.index()].saturating_add(1);
+        if let Some((added, removed)) = c.lines {
+            self.added += added;
+            self.removed += removed;
+            let file = c.path.as_deref().unwrap_or(&c.label);
+            if !self.files.iter().any(|f| f == file) {
+                self.files.push(file.to_string());
+            }
+        }
+    }
+
+    fn tally(&self, start: u64, end: Option<u64>) -> Tally {
+        let end = end.unwrap_or(self.end).max(self.end);
+        Tally {
+            calls: self.calls,
+            files: self.files.len() as u32,
+            added: self.added,
+            removed: self.removed,
+            mix: self.mix,
+            took_ms: Some(end.saturating_sub(start)),
+        }
+    }
+
+    /// Ends the turn: its lines get its timeline, from its start to `end` (its done line)
+    /// or else the latest end among them.
+    fn close(&mut self, end: Option<u64>, out: &mut [Shape]) {
+        if let Some(start) = self.start {
+            let end = end.unwrap_or(self.end).max(self.end).max(start + 1);
+            for &i in &self.members {
+                out[i].timeline = Some((start, end));
+            }
+        }
+        *self = Acc::default();
     }
 }
 
@@ -275,15 +738,18 @@ pub struct Classified {
     pub verb: String,
     /// What it did it to, by name only; empty when there is nothing to name.
     pub label: String,
+    /// The file a file tool (read, write, edit) worked on, whole, as the agent gave it,
+    /// so the log can open it. None for every other tool.
+    pub path: Option<String>,
 }
 
 /// What a tool call is. `input` is the tool's input as the agent hands it to a hook;
-/// only names are taken from it.
+/// only names are taken from it, and a file tool's path.
 pub fn classify(tool: &str, input: &Value) -> Classified {
     use Category::*;
     let s = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("");
     let named = |v: &str, max: usize| if is_name(v, max) { v.to_string() } else { String::new() };
-    let c = |category: Category, verb: &str, label: String| Classified { category, verb: verb.to_string(), label };
+    let c = |category: Category, verb: &str, label: String| Classified { category, verb: verb.to_string(), label, path: None };
     if let Some(rest) = tool.strip_prefix("mcp__") {
         return classify_mcp(rest);
     }
@@ -296,7 +762,7 @@ pub fn classify(tool: &str, input: &Value) -> Classified {
                 "Write" => "write",
                 _ => "edit",
             };
-            c(category, verb, short_path(path))
+            Classified { path: (!path.is_empty()).then(|| path.to_string()), ..c(category, verb, short_path(path)) }
         }
         // The pattern is left out: it can be words from the work.
         "Glob" | "Grep" | "LS" => c(Files, &tool.to_ascii_lowercase(), short_path(s("path"))),
@@ -358,7 +824,43 @@ fn classify_mcp(rest: &str) -> Classified {
         (true, false) => server.to_string(),
         _ => String::new(),
     };
-    Classified { category, verb: "mcp".to_string(), label }
+    Classified { category, verb: "mcp".to_string(), label, path: None }
+}
+
+/// Lines a file tool added and removed, from what the tool answered: the agent's own
+/// diff (Claude's `structuredPatch`, a hunk's lines each led by `+`, `-` or a space), or
+/// for a file it created, which comes with an empty diff, the lines it wrote. None for
+/// any other tool, or an answer without a diff.
+pub fn changed_lines(tool: &str, response: &Value) -> Option<(u32, u32)> {
+    if !matches!(tool, "Write" | "Edit" | "MultiEdit") {
+        return None;
+    }
+    let patch = response.get("structuredPatch")?.as_array()?;
+    if patch.is_empty() && response.get("type").and_then(Value::as_str) == Some("create") {
+        let content = response.get("content").and_then(Value::as_str).unwrap_or("");
+        return Some((content.lines().count() as u32, 0));
+    }
+    let (mut added, mut removed) = (0u32, 0u32);
+    for hunk in patch {
+        for line in hunk.get("lines").and_then(Value::as_array).into_iter().flatten() {
+            match line.as_str().and_then(|l| l.chars().next()) {
+                Some('+') => added += 1,
+                Some('-') => removed += 1,
+                _ => {}
+            }
+        }
+    }
+    Some((added, removed))
+}
+
+/// `s` when it is a name (letters, digits, `-_.:/`, at most `max` long), else empty: for
+/// a word the agent gives, such as a sub-agent's type, that must never be free text.
+pub fn plain_name(s: &str, max: usize) -> String {
+    if is_name(s, max) {
+        s.to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// A file Claude Code reads as memory: an instruction file, or anything in an auto-memory
@@ -842,7 +1344,19 @@ mod tests {
     }
 
     fn bash(label: &str) -> Classified {
-        Classified { category: Shell, verb: "bash".into(), label: label.into() }
+        Classified { category: Shell, verb: "bash".into(), label: label.into(), path: None }
+    }
+
+    fn edit(file: &str) -> Classified {
+        classify("Edit", &json!({ "file_path": file }))
+    }
+
+    fn ask() -> Classified {
+        classify("AskUserQuestion", &json!({}))
+    }
+
+    fn pendings(b: &Board) -> Vec<&Pending> {
+        b.lines.iter().filter_map(|l| if let Line::Pending(p) = l { Some(p) } else { None }).collect()
     }
 
     fn calls(b: &Board) -> Vec<&Call> {
@@ -857,10 +1371,10 @@ mod tests {
     fn a_call_runs_until_its_end_and_counts_once() {
         let mut b = Board::default();
         b.bind("s1", 1);
-        b.tool_started("t1", bash("cargo test"), false, 10);
-        b.tool_started("t1", bash("cargo test"), false, 11);
+        b.tool_started("t1", bash("cargo test"), None, 10);
+        b.tool_started("t1", bash("cargo test"), None, 11);
         assert_eq!((b.calls, b.running()), (1, 1));
-        b.tool_ended("t1", Status::Ok, None, 20);
+        b.tool_ended("t1", Status::Ok, None, None, 20);
         assert_eq!(b.running(), 0);
         assert_eq!(calls(&b)[0].ended_ms, Some(20));
         assert_eq!(calls(&b)[0].duration(99), 10, "with no measure of its own, from when it was heard of");
@@ -871,19 +1385,19 @@ mod tests {
     #[test]
     fn a_call_takes_the_time_the_agent_measured() {
         let mut b = Board::default();
-        b.tool_started("t1", bash("ls"), false, 100);
-        b.tool_ended("t1", Status::Ok, Some(12), 100);
+        b.tool_started("t1", bash("ls"), None, 100);
+        b.tool_ended("t1", Status::Ok, Some(12), None, 100);
         assert_eq!(calls(&b)[0].duration(500), 12);
         assert_eq!(format_duration(calls(&b)[0].duration(500)), "12ms");
-        b.tool_started("t2", bash("ls"), false, 200);
+        b.tool_started("t2", bash("ls"), None, 200);
         assert_eq!(calls(&b)[1].duration(450), 250, "a running call counts up from its start");
     }
 
     #[test]
     fn an_end_before_its_start_is_kept_for_it() {
         let mut b = Board::default();
-        b.tool_ended("t1", Status::Failed, Some(7), 5);
-        b.tool_started("t1", bash("cargo"), false, 6);
+        b.tool_ended("t1", Status::Failed, Some(7), None, 5);
+        b.tool_started("t1", bash("cargo"), None, 6);
         let c = calls(&b)[0];
         assert_eq!((c.status, c.ended_ms, c.took_ms), (Status::Failed, Some(6), Some(7)));
     }
@@ -893,7 +1407,7 @@ mod tests {
         let mut b = Board::default();
         b.bind("s1", 1);
         b.prompt(100);
-        b.subagent_started("a1");
+        b.subagent_started("a1", "", 0);
         b.turn_ended(1_300);
         b.report(2_000);
         b.subagent_stopped("a1");
@@ -902,7 +1416,7 @@ mod tests {
             marks(&b),
             vec![
                 Mark::Conversation,
-                Mark::Prompt,
+                Mark::Prompt(1),
                 Mark::Done { took_ms: Some(1_200), waiting: 1 },
                 Mark::Report,
                 Mark::Done { took_ms: Some(500), waiting: 0 },
@@ -914,7 +1428,7 @@ mod tests {
     fn a_new_conversation_is_marked_and_the_old_lines_stay() {
         let mut b = Board::default();
         b.bind("s1", 1);
-        b.tool_started("t1", bash("ls"), false, 2);
+        b.tool_started("t1", bash("ls"), None, 2);
         b.bind("s1", 3);
         assert_eq!((marks(&b).len(), b.calls), (1, 1), "the same conversation again (a compaction) is no new one");
         b.bind("s2", 4);
@@ -925,8 +1439,8 @@ mod tests {
     #[test]
     fn an_interrupt_stops_what_runs() {
         let mut b = Board::default();
-        b.tool_started("t1", bash("sleep"), false, 100);
-        b.subagent_started("a1");
+        b.tool_started("t1", bash("sleep"), None, 100);
+        b.subagent_started("a1", "", 0);
         b.interrupted(200);
         assert_eq!(calls(&b)[0].status, Status::Stopped);
         assert!(b.subagents.is_empty());
@@ -936,10 +1450,10 @@ mod tests {
     #[test]
     fn running_calls_outlast_finished_lines_when_the_log_is_full() {
         let mut b = Board::default();
-        b.tool_started("long", bash("sleep"), false, 0);
+        b.tool_started("long", bash("sleep"), None, 0);
         for i in 0..KEEP + 10 {
-            b.tool_started(&format!("t{i}"), bash("ls"), false, 1);
-            b.tool_ended(&format!("t{i}"), Status::Ok, None, 2);
+            b.tool_started(&format!("t{i}"), bash("ls"), None, 1);
+            b.tool_ended(&format!("t{i}"), Status::Ok, None, None, 2);
         }
         assert_eq!(b.lines.len(), KEEP);
         assert!(calls(&b).iter().any(|c| c.id == "long"));
@@ -951,5 +1465,144 @@ mod tests {
         assert_eq!(format_duration(302), "302ms");
         assert_eq!(format_duration(5_840), "5.8s");
         assert_eq!(format_duration(65_000), "1m05s");
+    }
+
+    #[test]
+    fn a_file_tool_carries_its_whole_path_and_nothing_else_does() {
+        assert_eq!(classify("Edit", &json!({"file_path": "/repo/src/a.rs"})).path.as_deref(), Some("/repo/src/a.rs"));
+        assert_eq!(classify("Read", &json!({"file_path": ""})).path, None);
+        assert_eq!(classify("Grep", &json!({"path": "/repo/src"})).path, None);
+        assert_eq!(classify("Bash", &json!({"command": "cat /repo/a.rs"})).path, None);
+    }
+
+    // The payloads are Claude 2.1.351's, trimmed to what is read.
+    #[test]
+    fn changed_lines_come_from_the_agents_own_diff() {
+        let edit = json!({"structuredPatch": [{"lines": [" one", "-three", "+THREE", "+3b", " four"]}]});
+        assert_eq!(changed_lines("Edit", &edit), Some((2, 1)));
+        let created = json!({"type": "create", "content": "a\nb\nc\n", "structuredPatch": []});
+        assert_eq!(changed_lines("Write", &created), Some((3, 0)));
+        let rewritten = json!({"type": "update", "structuredPatch": [{"lines": ["-one", "-two", "+a"]}]});
+        assert_eq!(changed_lines("Write", &rewritten), Some((1, 2)));
+        assert_eq!(changed_lines("Read", &edit), None);
+        assert_eq!(changed_lines("Edit", &json!({})), None);
+    }
+
+    #[test]
+    fn a_sub_agents_calls_hang_under_its_thread() {
+        let mut b = Board::default();
+        b.subagent_started("a1", "Explore", 10);
+        b.tool_started("t1", bash("ls"), Some("a1"), 11);
+        b.tool_started("t2", bash("ls"), Some("a2"), 12);
+        b.subagent_started("a2", "Plan", 13);
+        b.tool_started("t3", bash("ls"), None, 14);
+        let threads: Vec<(u8, &str)> = b
+            .lines
+            .iter()
+            .filter_map(|l| if let Line::Thread { slot, name, .. } = l { Some((*slot, name.as_str())) } else { None })
+            .collect();
+        assert_eq!(threads, vec![(0, "Explore"), (1, "Plan")], "a call heard before its start opens the thread, the start names it");
+        let slots: Vec<Option<u8>> = calls(&b).iter().map(|c| c.thread).collect();
+        assert_eq!(slots, vec![Some(0), Some(1), None]);
+    }
+
+    #[test]
+    fn an_approval_waits_until_the_call_it_allowed_has_run() {
+        let mut b = Board::default();
+        b.tool_started("t1", bash("cargo test"), None, 1_000);
+        b.permission_asked(bash("cargo test"), 1_050);
+        assert_eq!(pendings(&b)[0].answer, None);
+        assert!(b.asking_about("t1"));
+        // Claude's measure of the call leaves out the wait.
+        b.tool_ended("t1", Status::Ok, Some(300), None, 4_350);
+        assert!(!b.asking_about("t1"));
+        let p = pendings(&b)[0];
+        assert_eq!((p.outcome(), p.waited_ms, p.label.as_str()), (Some("allowed"), Some(3_000), "cargo test"));
+        assert_eq!(b.calls, 1, "an approval is no call of its own");
+    }
+
+    #[test]
+    fn the_dialog_leaving_answers_and_esc_before_it_says_no() {
+        let mut b = Board::default();
+        b.tool_started("t1", bash("rm"), None, 1_000);
+        b.permission_asked(bash("rm"), 1_000);
+        b.user_interrupted(3_000);
+        b.dialog_closed(3_100);
+        let p = pendings(&b)[0];
+        assert_eq!((p.outcome(), p.waited_ms), (Some("denied"), Some(2_000)));
+        assert_eq!(calls(&b)[0].status, Status::Stopped, "a denied call never ran");
+
+        let mut b = Board::default();
+        b.tool_started("t1", bash("cargo build"), None, 1_000);
+        b.permission_asked(bash("cargo build"), 1_000);
+        b.dialog_closed(2_500);
+        b.user_interrupted(9_000);
+        let p = pendings(&b)[0];
+        assert_eq!((p.outcome(), p.waited_ms), (Some("allowed"), Some(1_500)), "Esc during the run it allowed changes nothing");
+    }
+
+    #[test]
+    fn a_no_picked_with_enter_shows_when_the_turn_ends_with_the_call_never_run() {
+        let mut b = Board::default();
+        b.prompt(500);
+        b.tool_started("t1", bash("rm"), None, 1_000);
+        b.permission_asked(bash("rm"), 1_000);
+        b.dialog_closed(2_000);
+        b.turn_ended(2_500);
+        assert_eq!(pendings(&b)[0].outcome(), Some("denied"));
+        assert_eq!(calls(&b)[0].status, Status::Stopped);
+    }
+
+    #[test]
+    fn a_question_is_its_pending_line_not_a_call() {
+        let mut b = Board::default();
+        b.tool_started("q1", ask(), None, 1_000);
+        b.permission_asked(ask(), 1_030);
+        assert_eq!((calls(&b).len(), b.calls), (0, 0));
+        b.tool_ended("q1", Status::Ok, Some(0), None, 4_030);
+        let p = pendings(&b)[0];
+        assert_eq!((p.ask, p.outcome(), p.waited_ms), (Ask::Question, Some("answered"), Some(3_000)));
+        assert!(b.early_ends.is_empty(), "its end found its line");
+    }
+
+    // The permission hook and the async start hook race; the start can come second.
+    #[test]
+    fn a_permission_heard_before_its_call_pairs_with_it() {
+        let mut b = Board::default();
+        b.permission_asked(bash("rm"), 1_000);
+        b.tool_started("t1", bash("rm"), None, 1_010);
+        b.tool_ended("t1", Status::Ok, Some(10), None, 2_020);
+        assert_eq!(pendings(&b)[0].outcome(), Some("allowed"));
+
+        let mut b = Board::default();
+        b.permission_asked(ask(), 1_000);
+        b.tool_started("q1", ask(), None, 1_010);
+        assert!(calls(&b).is_empty());
+        b.user_interrupted(2_000);
+        assert_eq!(pendings(&b)[0].outcome(), Some("dismissed"));
+    }
+
+    #[test]
+    fn shape_lays_each_turn_out_on_its_own_timeline() {
+        let mut b = Board::default();
+        b.prompt(1_000);
+        b.tool_started("t1", edit("/r/a.rs"), None, 1_100);
+        b.tool_ended("t1", Status::Ok, Some(10), Some((3, 1)), 1_200);
+        b.tool_started("t2", edit("/r/a.rs"), None, 1_300);
+        b.tool_ended("t2", Status::Ok, Some(10), Some((2, 0)), 1_400);
+        b.tool_started("t3", bash("cargo test"), None, 1_500);
+        b.tool_ended("t3", Status::Ok, Some(400), None, 1_900);
+        b.turn_ended(3_000);
+        b.prompt(5_000);
+        b.tool_started("t4", bash("ls"), None, 5_100);
+        let s = b.shape(6_000);
+        assert_eq!(s[1].timeline, Some((1_000, 3_000)));
+        let done = s[4].tally.expect("a done line sums its turn");
+        assert_eq!((done.calls, done.files, done.added, done.removed, done.took_ms), (3, 1, 5, 1, Some(2_000)));
+        assert_eq!(done.mix[Category::Files.index()], 2);
+        let prompt = s[0].tally.expect("a turn that is over can fold");
+        assert_eq!((prompt.calls, prompt.took_ms), (3, Some(2_000)));
+        assert_eq!(s[5].tally, None, "the turn still running cannot");
+        assert_eq!(s[6].timeline, Some((5_000, 6_000)), "an open turn reaches as far as its running call");
     }
 }
