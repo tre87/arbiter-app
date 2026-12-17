@@ -84,6 +84,9 @@ fn apply_new_lines(dir: &Path, h: &Arc<AgentHandle>) {
 }
 
 pub(crate) fn apply_lines(h: &Arc<AgentHandle>, text: &str) {
+    // A tool call changes nothing on the pane's screen or its lifecycle, so the activity
+    // map would otherwise wait for the next frame something else asks for.
+    let mut redraw = false;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Some((kind, session, event)) = crate::agent_shim::decode_event(line) else {
             crate::debug::debug_log(&format!("agent_watch: pane {} skipped {line:?}", h.pane_id));
@@ -100,6 +103,7 @@ pub(crate) fn apply_lines(h: &Arc<AgentHandle>, text: &str) {
             continue;
         }
         h.apply(kind, session.as_deref(), &event);
+        redraw |= matches!(event, AgentEvent::ToolStarted { .. } | AgentEvent::ToolEnded { .. });
         if matches!(event, AgentEvent::SessionBound { .. }) {
             if let Some(slot) = h.start_slot.get() {
                 slot.release();
@@ -113,6 +117,9 @@ pub(crate) fn apply_lines(h: &Arc<AgentHandle>, text: &str) {
                 crate::priority::raise_agent_under(shell, kind);
             }
         }
+    }
+    if redraw {
+        crate::session::wake_ui();
     }
 }
 

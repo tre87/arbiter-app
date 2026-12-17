@@ -121,10 +121,11 @@ fn wanted(
     d: &PaneData,
     now: u64,
 ) -> Option<banner::State> {
-    if !settings.show_agent_banner || !d.session.agent_running() {
+    let s = d.term()?;
+    if !settings.show_agent_banner || !s.agent_running() {
         return None;
     }
-    let status = d.session.agent_status();
+    let status = s.agent_status();
     // Hidden when idle, the banner is there exactly when the pane's working bar is:
     // one rule for both, so they can never disagree. Whether an agent paused on its
     // sub-agents is working is the lifecycle's business, not the banner's; holds added
@@ -135,7 +136,7 @@ fn wanted(
     let state = match status.lifecycle {
         Lifecycle::Working => banner::State::Working,
         Lifecycle::Attention => banner::State::Attention,
-        _ if flag_is_up(done.get(&d.history_id).copied(), d.session.last_interrupt_ms(), now) => {
+        _ if flag_is_up(done.get(&d.history_id).copied(), s.last_interrupt_ms(), now) => {
             banner::State::Done
         }
         _ => banner::State::Idle,
@@ -216,7 +217,7 @@ pub fn refresh(state: &mut State) {
             };
             let scene = banner::Scene {
                 state: showing,
-                helpers: b.seat(&d.session.subagent_ids()),
+                helpers: b.seat(&d.term().map(|s| s.subagent_ids()).unwrap_or_default()),
                 weather: banner::Weather::drifting(b.t),
                 day: banner::day_phase(b.t),
             };
@@ -264,7 +265,9 @@ impl PaneBanner {
         let pushing = self.shown && rows;
         if pushing != self.pushing {
             self.pushing = pushing;
-            d.session.suppress_activity(REPAINT_MS);
+            if let Some(s) = d.term() {
+                s.suppress_activity(REPAINT_MS);
+            }
         }
         self.shown
     }

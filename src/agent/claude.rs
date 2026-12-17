@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 
+use crate::activity::Status;
+
 use super::{
     field, hook_exe, plausible_session_id, Agent, AgentEvent, AgentKind, GlyphBits, GlyphRange,
     HookOutcome, Lead, LaunchCtx, LaunchSpec, MenuRule, PromptShape, RowRule, ScreenProfile,
@@ -210,6 +212,10 @@ impl Agent for Claude {
     fn launch(&self, ctx: &LaunchCtx) -> Option<LaunchSpec> {
         let command = format!("\"{}\" agent-hook claude", hook_exe(ctx.arbiter_exe));
         let entry = serde_json::json!([{ "hooks": [{ "type": "command", "command": command }] }]);
+        // The activity log's tool calls. `async` so a call never waits on the hook: the
+        // log is told, the tool does not ask. Two hooks per call, so the start and the end
+        // can reach the event log in either order (`activity::Board` takes both).
+        let tool = serde_json::json!([{ "hooks": [{ "type": "command", "command": command, "async": true }] }]);
         // No `statusLine`: the user's own status line runs as configured. The session id
         // comes from SessionStart, which fires on startup, resume, /clear and compaction.
         // Claude merges these hooks with the user's own.
@@ -224,6 +230,9 @@ impl Agent for Claude {
                 // Only to hear Claude being woken by a sub-agent's report.
                 "UserPromptSubmit": entry.clone(),
                 "Stop": entry,
+                "PreToolUse": tool.clone(),
+                "PostToolUse": tool.clone(),
+                "PostToolUseFailure": tool,
             }
         });
         let path = ctx.dir.join("settings.json");
@@ -277,6 +286,28 @@ impl Agent for Claude {
                 Some(id) => AgentEvent::SubagentStopped { id: id.to_string() },
                 None => return HookOutcome::default(),
             },
+            // A tool call, for the activity log. Classified here, in the hook process, so
+            // that only names reach the event log: the input (a file's new content, a
+            // command line) and the output stay in this process.
+            "PreToolUse" => {
+                let (Some(id), Some(tool)) = (field(&v, &["tool_use_id"]), field(&v, &["tool_name"])) else {
+                    return HookOutcome::default();
+                };
+                let input = v.get("tool_input").unwrap_or(&serde_json::Value::Null);
+                let call = crate::activity::classify(tool, input);
+                // Claude names the sub-agent a call came from; the main loop's carry none.
+                let sub = field(&v, &["agent_id"]).is_some_and(|a| !a.is_empty());
+                AgentEvent::ToolStarted { id: id.to_string(), call, sub }
+            }
+            name @ ("PostToolUse" | "PostToolUseFailure") => {
+                let Some(id) = field(&v, &["tool_use_id"]) else { return HookOutcome::default() };
+                let status = match name {
+                    "PostToolUse" => Status::Ok,
+                    _ if v.get("is_interrupt").and_then(|b| b.as_bool()) == Some(true) => Status::Stopped,
+                    _ => Status::Failed,
+                };
+                AgentEvent::ToolEnded { id: id.to_string(), status }
+            }
             "Notification" => match field(&v, &["notification_type"]).unwrap_or("") {
                 // `idle_prompt` is never attention: it fires after ~60s idle and would
                 // turn a merely-idle pane amber (idle stays grey). What it does say is
@@ -611,7 +642,47 @@ mod tests {
         for ev in ["SessionStart", "Notification", "PermissionRequest", "SubagentStart", "SubagentStop", "UserPromptSubmit", "Stop"] {
             let cmd = v.pointer(&format!("/hooks/{ev}/0/hooks/0/command")).and_then(|c| c.as_str());
             assert_eq!(cmd, Some("\"/opt/arbiter\" agent-hook claude"), "{ev}");
+            assert!(v.pointer(&format!("/hooks/{ev}/0/hooks/0/async")).is_none(), "{ev} must be heard before Claude goes on");
+        }
+        // The activity log's hooks never hold a tool call up.
+        for ev in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
+            let cmd = v.pointer(&format!("/hooks/{ev}/0/hooks/0/command")).and_then(|c| c.as_str());
+            assert_eq!(cmd, Some("\"/opt/arbiter\" agent-hook claude"), "{ev}");
+            assert_eq!(v.pointer(&format!("/hooks/{ev}/0/hooks/0/async")), Some(&serde_json::json!(true)), "{ev}");
         }
         assert_eq!(spec.args, vec![("--settings", SETTINGS_ENV.to_string())]);
+    }
+
+    // A tool call becomes a category, a verb and names; nothing of its input or output is
+    // kept.
+    #[test]
+    fn tool_hooks_become_classified_tool_events() {
+        let started = hook(
+            r#"{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Write","tool_use_id":"toolu_1","tool_input":{"file_path":"/repo/src/main.rs","content":"SECRET"}}"#,
+        );
+        let call = crate::activity::Classified {
+            category: crate::activity::Category::Files,
+            verb: "write".into(),
+            label: "src/main.rs".into(),
+        };
+        assert_eq!(started.events, vec![AgentEvent::ToolStarted { id: "toolu_1".into(), call, sub: false }]);
+        let line = crate::agent_shim::encode_event(AgentKind::Claude, Some("s"), &started.events[0], 1);
+        assert!(!line.contains("SECRET"), "{line}");
+        let from_sub = hook(
+            r#"{"session_id":"s","hook_event_name":"PreToolUse","agent_id":"a1","tool_name":"Bash","tool_use_id":"toolu_2","tool_input":{"command":"git push"}}"#,
+        );
+        assert!(matches!(&from_sub.events[..], [AgentEvent::ToolStarted { sub: true, .. }]));
+        let ok = hook(r#"{"session_id":"s","hook_event_name":"PostToolUse","tool_use_id":"toolu_1","tool_response":{"x":1}}"#);
+        assert_eq!(ok.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Ok }]);
+        let failed = hook(r#"{"session_id":"s","hook_event_name":"PostToolUseFailure","tool_use_id":"toolu_1","error":"boom"}"#);
+        assert_eq!(failed.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Failed }]);
+        let stopped =
+            hook(r#"{"session_id":"s","hook_event_name":"PostToolUseFailure","tool_use_id":"toolu_1","is_interrupt":true}"#);
+        assert_eq!(stopped.events, vec![AgentEvent::ToolEnded { id: "toolu_1".into(), status: Status::Stopped }]);
+        // The round trip through the log keeps every field.
+        for ev in started.events.iter().chain(&from_sub.events).chain(&failed.events) {
+            let line = crate::agent_shim::encode_event(AgentKind::Claude, Some("s"), ev, 1);
+            assert_eq!(crate::agent_shim::decode_event(&line).map(|(_, _, e)| e).as_ref(), Some(ev));
+        }
     }
 }

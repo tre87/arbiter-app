@@ -1426,6 +1426,17 @@ impl Session {
         self.agent.finish_seq()
     }
 
+    /// What the agent here has been doing, for the activity log (a copy).
+    pub fn activity(&self) -> crate::activity::Board {
+        self.agent.activity()
+    }
+
+    /// The agent bound here, running or not: its kind outlives the process, so a log can
+    /// still name the agent it shows.
+    pub fn agent_kind(&self) -> Option<crate::agent::AgentKind> {
+        self.agent.kind()
+    }
+
     /// The user submitted a slash command here, so the chooser it opens is theirs.
     pub fn note_slash_command(&self) {
         self.agent.note_slash_command();

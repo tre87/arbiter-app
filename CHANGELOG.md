@@ -19,6 +19,28 @@ history belongs to the prior Tauri/Vue web app it replaced.
 - **Shared terminals are marked.** Violet means shared, magenta means a browser is
   connected: on the header button, as a dot left of the workspace tab's icon, and in
   the overview.
+- **Activity log: a pane that lists what an agent is doing.** Open one from the header
+  button or the right-click menu of a terminal running Claude, choosing with an arrow
+  whether it opens left, right, above or below it; Ctrl+Shift+G opens it on the right.
+  It reads like a
+  terminal: a line per tool call with the time, an icon and a verb in the colour of the
+  kind of work (files, shell, web, browser, MCP tools, skills, sub-agents, memory, you),
+  what the call was about and how long it took. A running call shows an hourglass and
+  its time so far, a failed one turns red, a sub-agent's calls hang under a guide line,
+  and prompts, finished turns and new conversations get lines of their own. A status
+  line underneath says whether the agent is working, what runs and how many calls it
+  made. A log and its terminal share a colour, shown as a pill in both headers, so with
+  several agents and several logs it is plain which is whose; a click on either pill
+  goes to the other pane, and the log's Follow button picks a different terminal. Logs are
+  saved with the layout. Only names are kept (a file's last two path components, a
+  command's name), never what a file holds or a command printed. Local Claude only for
+  now: a Claude over SSH runs no hooks Arbiter can hear.
+- **Move a pane.** A pane's right-click menu has Move Pane, with a row for each pane next
+  to it, named and marked with the side it is on. Swap trades places with it (two panes
+  of one split keep their own sizes). Above and Below join a neighbour on the left or
+  right in a column: in `Terminal 1 | Terminal 2`, Below on Terminal 2's row puts it
+  under Terminal 1. Left and Right join a neighbour above or below in a row. A terminal
+  or a log moves whole: the shell keeps running, nothing is restarted.
 
 ## [1.8.3] - 2026-11-30
 

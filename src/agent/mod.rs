@@ -111,6 +111,11 @@ pub enum AgentEvent {
     /// replaces whatever was counted from starts and stops: a report lost on the way
     /// is put right by the next of these.
     BackgroundAgents { ids: Vec<String> },
+    /// A tool call began, already classified for the activity log by the hook process
+    /// (`activity::classify`): names only. `sub` when a sub-agent made it.
+    ToolStarted { id: String, call: crate::activity::Classified, sub: bool },
+    /// That call ended.
+    ToolEnded { id: String, status: crate::activity::Status },
 }
 
 /// A hook invocation, normalized: the conversation it came from (for agents that host

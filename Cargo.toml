@@ -183,6 +183,10 @@ objc2-foundation = { version = "0.2", features = ["NSGeometry"] }
 # synchronously when AppKit posts NSWindowDidResize (no resize flicker).
 block2 = "0.5"
 
+# localtime_r, for the activity log's clock. Already in the tree.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Windows-native glyph rasterisation (DirectWrite + Direct2D + WIC): system font
 # fallback + colour emoji, the OS-native equivalent of the macOS CoreText path.
 # Only pulled when targeting Windows.
@@ -230,6 +234,8 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi_Common",
     # ID3D12Device5::RemoveDevice, for ARBITER_TEST_GPU_LOSS (a GPU reset on demand).
     "Win32_Graphics_Direct3D12",
+    # GetLocalTime, for the activity log's clock.
+    "Win32_System_SystemInformation",
 ] }
 # WebView2 suspend/resume (ICoreWebView2_3) for the hidden usage helper — keeps the
 # backgrounded renderer fetching. Same version wry 0.45 uses (windows-core 0.58, so

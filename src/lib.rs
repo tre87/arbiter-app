@@ -2,6 +2,7 @@
 //! binary (`main.rs`) and the Iced shell binary (`bin/iced_shell.rs`).
 
 pub mod about;
+pub mod activity;
 pub mod agent;
 pub mod agent_banner;
 pub mod agent_screen;

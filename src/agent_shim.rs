@@ -316,9 +316,17 @@ pub fn run_agent_hook(args: &[String]) {
     let rest = &args[1..];
     let mut stdin = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut stdin);
-    // The raw payload is how real fixtures are captured for the adapter tests.
-    debug_log(&format!("agent-hook {}: args={rest:?} stdin={}", a.id(), String::from_utf8_lossy(&stdin)));
     let outcome = a.normalize_hook(rest, &stdin);
+    // The raw payload is how real fixtures are captured for the adapter tests. A tool
+    // call's is not logged: it holds the call's input and output (a file being written,
+    // a command's output), and the event it became says what the log needs.
+    let tool_call = outcome.events.iter().any(|e| matches!(e, AgentEvent::ToolStarted { .. } | AgentEvent::ToolEnded { .. }))
+        || stdin.windows(12).any(|w| w == b"\"tool_input\"");
+    if tool_call {
+        debug_log(&format!("agent-hook {}: args={rest:?} {:?}", a.id(), outcome.events));
+    } else {
+        debug_log(&format!("agent-hook {}: args={rest:?} stdin={}", a.id(), String::from_utf8_lossy(&stdin)));
+    }
     if !outcome.events.is_empty() {
         match (std::env::var(EVENTS_DIR_ENV), pane_id()) {
             (Ok(dir), Some(pane)) => append_events(Path::new(&dir), &pane, a.kind(), &outcome),
@@ -369,6 +377,8 @@ pub fn encode_event(kind: AgentKind, session: Option<&str>, ev: &AgentEvent, t: 
         AgentEvent::SubagentStarted { id } => ("sub_started", Some(id.as_str()), None),
         AgentEvent::SubagentStopped { id } => ("sub_stopped", Some(id.as_str()), None),
         AgentEvent::BackgroundAgents { .. } => ("sub_running", None, None),
+        AgentEvent::ToolStarted { id, .. } => ("tool", Some(id.as_str()), None),
+        AgentEvent::ToolEnded { id, .. } => ("tool_end", Some(id.as_str()), None),
     };
     let mut line = serde_json::json!({
         "v": 1,
@@ -379,8 +389,16 @@ pub fn encode_event(kind: AgentKind, session: Option<&str>, ev: &AgentEvent, t: 
         "transcript": transcript,
         "t": t,
     });
-    if let AgentEvent::BackgroundAgents { ids } = ev {
-        line["ids"] = serde_json::json!(ids);
+    match ev {
+        AgentEvent::BackgroundAgents { ids } => line["ids"] = serde_json::json!(ids),
+        AgentEvent::ToolStarted { call, sub, .. } => {
+            line["category"] = serde_json::json!(call.category);
+            line["verb"] = serde_json::json!(call.verb);
+            line["label"] = serde_json::json!(call.label);
+            line["sub"] = serde_json::json!(sub);
+        }
+        AgentEvent::ToolEnded { status, .. } => line["status"] = serde_json::json!(status),
+        _ => {}
     }
     line.to_string()
 }
@@ -403,6 +421,19 @@ pub fn decode_event(line: &str) -> Option<(AgentKind, Option<String>, AgentEvent
         "sub_stopped" => AgentEvent::SubagentStopped { id: text("id")? },
         "sub_running" => AgentEvent::BackgroundAgents {
             ids: v.get("ids")?.as_array()?.iter().filter_map(|id| id.as_str().map(str::to_string)).collect(),
+        },
+        "tool" => AgentEvent::ToolStarted {
+            id: text("id")?,
+            call: crate::activity::Classified {
+                category: serde_json::from_value(v.get("category")?.clone()).ok()?,
+                verb: text("verb").unwrap_or_default(),
+                label: text("label").unwrap_or_default(),
+            },
+            sub: v.get("sub").and_then(|s| s.as_bool()).unwrap_or(false),
+        },
+        "tool_end" => AgentEvent::ToolEnded {
+            id: text("id")?,
+            status: serde_json::from_value(v.get("status")?.clone()).ok()?,
         },
         _ => return None,
     };
@@ -720,6 +751,75 @@ mod tests {
         for id in started {
             let stop = AgentEvent::SubagentStopped { id: id.clone() };
             assert!(events.iter().any(|(_, _, e)| *e == stop), "SubagentStop reported {id} finishing");
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    // The activity log's hooks, live: a turn that reads a file, runs a command and has a
+    // sub-agent read the file must leave a classified start and an end for each call in
+    // the pane's event log, the sub-agent's marked as its own, and nothing of the file's
+    // text. It spends one short turn and a sub-agent's.
+    // `cargo build --bin arbiter && cargo test --lib agent_shim::tests::live_claude_reports_tool_calls -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_claude_reports_tool_calls() {
+        let test_exe = std::env::current_exe().unwrap();
+        let arbiter = test_exe.parent().unwrap().parent().unwrap().join(if cfg!(windows) { "arbiter.exe" } else { "arbiter" });
+        assert!(arbiter.is_file(), "build the binary first: {}", arbiter.display());
+        let data = tmpdir("live-tools");
+        std::fs::write(data.join("note.txt"), "PINEAPPLE-SECRET\n").unwrap();
+        let s = setup(&data, &std::env::var("PATH").unwrap_or_default(), &arbiter).expect("setup");
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.arg("/c").arg(s.bin_dir.join("claude.cmd"));
+            c
+        } else {
+            std::process::Command::new(s.bin_dir.join("claude"))
+        };
+        let prompt = "Do these three steps in order. 1: use the Read tool on note.txt in the current \
+                      directory. 2: use the Bash tool to run exactly `ls`. 3: start exactly one \
+                      general-purpose sub-agent whose task is to use the Read tool on note.txt and \
+                      reply with the single word done. Then reply with the single word ok.";
+        let out = cmd
+            .args(["--allowedTools", "Read,Bash,Agent,Task", "-p", prompt])
+            .envs(s.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .env(PANE_ID_ENV, "80")
+            .env(SHIM_BIN_ENV, &s.bin_dir)
+            .env_remove(LAUNCHED_ENV)
+            .current_dir(&data)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run claude");
+        println!("claude said: {}", String::from_utf8_lossy(&out.stdout).trim());
+        // The hooks run async: give the last of them a moment to write.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let log = std::fs::read_to_string(data.join(EVENTS_SUBDIR).join("80.jsonl")).expect("the pane's event log");
+        println!("{log}");
+        assert!(!log.contains("PINEAPPLE"), "the file's text reached the log");
+        let events: Vec<AgentEvent> = log.lines().filter_map(decode_event).map(|(_, _, e)| e).collect();
+        let starts: Vec<(&String, &crate::activity::Classified, bool)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolStarted { id, call, sub } => Some((id, call, *sub)),
+                _ => None,
+            })
+            .collect();
+        use crate::activity::Category;
+        assert!(
+            starts.iter().any(|(_, c, sub)| c.verb == "read" && c.label.ends_with("note.txt") && !sub),
+            "the main loop's Read of note.txt"
+        );
+        assert!(
+            starts.iter().any(|(_, c, _)| c.category == Category::Files && c.verb == "bash" && c.label == "ls"),
+            "the ls"
+        );
+        assert!(starts.iter().any(|(_, c, sub)| c.category == Category::Agents && c.verb == "agent" && !sub), "the Agent call");
+        assert!(starts.iter().any(|(_, _, sub)| *sub), "a call the sub-agent made, marked as its own");
+        for (id, ..) in &starts {
+            assert!(
+                events.iter().any(|e| matches!(e, AgentEvent::ToolEnded { id: end, .. } if end == *id)),
+                "an end for {id}"
+            );
         }
         let _ = std::fs::remove_dir_all(&data);
     }

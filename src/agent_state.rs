@@ -215,6 +215,9 @@ pub struct AgentHandle {
     /// so the next connection resumes that very conversation; cleared once the agent is
     /// seen to have exited, or says the conversation is gone.
     remote_session: Mutex<Option<String>>,
+    /// What the agent has been doing, for the activity log. Fed by
+    /// `apply` and nothing else; it never decides the lifecycle.
+    activity: Mutex<crate::activity::Board>,
 }
 
 /// Working reverts to ready after this long without a detected spinner frame. Must
@@ -337,7 +340,33 @@ impl AgentHandle {
             remote_pending: Mutex::new(None),
             remote_typed: AtomicBool::new(false),
             remote_session: Mutex::new(None),
+            activity: Mutex::new(crate::activity::Board::default()),
         })
+    }
+
+    /// A copy of the activity log, for drawing.
+    pub fn activity(&self) -> crate::activity::Board {
+        self.activity.lock().unwrap().clone()
+    }
+
+    /// What `event` adds to the activity log. Called for an event already accepted for
+    /// this pane's agent.
+    fn note_activity_event(&self, event: &AgentEvent) {
+        let now = now_ms();
+        let mut b = self.activity.lock().unwrap();
+        match event {
+            AgentEvent::SessionBound { id, .. } => b.bind(id, now),
+            AgentEvent::PromptTyped => b.prompt(now),
+            AgentEvent::TurnStarted => b.report(now),
+            AgentEvent::TurnEnded => b.turn_ended(now),
+            AgentEvent::Interrupted => b.interrupted(now),
+            AgentEvent::SubagentStarted { id } => b.subagent_started(id),
+            AgentEvent::SubagentStopped { id } => b.subagent_stopped(id),
+            AgentEvent::BackgroundAgents { ids } => b.subagents_running(ids),
+            AgentEvent::ToolStarted { id, call, sub } => b.tool_started(id, call.clone(), *sub, now),
+            AgentEvent::ToolEnded { id, status } => b.tool_ended(id, *status, now),
+            AgentEvent::NeedsAttention | AgentEvent::SessionEnded => {}
+        }
     }
 
     // ── Which agent ──────────────────────────────────────────────────────────────
@@ -592,6 +621,7 @@ impl AgentHandle {
             // A new conversation (startup, resume, `/clear`) has nothing pending yet.
             self.forget_pending();
             self.suppress_activity(START_QUIET_MS);
+            self.note_activity_event(event);
             return;
         }
         if !self.running.load(Ordering::Relaxed) || self.kind() != Some(kind) {
@@ -600,8 +630,12 @@ impl AgentHandle {
         if let Some(id) = session {
             self.touch_session(id);
         }
+        self.note_activity_event(event);
         match event {
             AgentEvent::SessionBound { .. } => {}
+            // The activity log's alone: a call says nothing the lifecycle does not
+            // already read from the screen and the turn's hooks.
+            AgentEvent::ToolStarted { .. } | AgentEvent::ToolEnded { .. } => {}
             AgentEvent::TurnStarted => {
                 // After the turn end it follows, even inside the same millisecond: an
                 // agent woken by a report starts its next turn the instant one ends.

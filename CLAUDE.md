@@ -499,6 +499,87 @@ or what counts as working. Three files:
 - **`src/bin/banner_preview.rs`** is a test window (`ARBITER_OPEN_BANNER=1`): one fake
   pane, a menu for the state, helpers, hour and weather. Use it to work on the art.
 
+## The activity log: a pane that lists what an agent is doing (2026-12-17)
+
+A pane kind of its own beside terminals, read like a terminal: one line per tool call
+(time, a Nerd Font icon and a verb in the colour of the kind of work, a name-only label,
+the time it took), lines of their own for a prompt, a turn's end, a sub-agent's report
+and a new conversation, newest at the bottom, and a status line under it. Our own design,
+written from scratch after looking at the lot-map Claude Code mod; no code of it is used.
+A circular map came first and was replaced by the log the same day at the user's request;
+nothing of it remains.
+
+- **The data is the agent's hooks.** Claude's adapter also registers `PreToolUse`,
+  `PostToolUse` and `PostToolUseFailure`, each `"async": true` so a tool never waits on
+  the hook (a hook process measured 7 to 20 ms on macOS). `normalize_hook` classifies the
+  call in the hook process (`activity::classify`: a `Category`, a one-word verb, a label),
+  so only names reach the event log as `AgentEvent::ToolStarted` / `ToolEnded`: a path's
+  last two components, a command's name and a subcommand from a fixed list, a host, an
+  MCP server and tool; never a Grep or Glob pattern. A tool hook's
+  raw payload is never written to the debug log either (it holds the file being written).
+  The shell classifier is ours (`classify_shell`): Web when any command reaches the
+  network, Files when every command only touches files, Shell otherwise; a here-document's
+  body is skipped, so its text never becomes a label.
+- **Async means a call's end can reach the log before its start.** `activity::Board`
+  keeps such ends (`early_ends`) for the start that follows. Measured with Claude 2.1.346
+  (`agent_shim::tests::live_claude_reports_tool_calls`): every call gets both, a
+  sub-agent's calls carry its `agent_id` (shown under a guide line), and a sub-agent
+  answers through a `SubagentHandback` tool.
+- **The log lives on `AgentHandle`** (`activity: activity::Board`, fed only by `apply`,
+  never deciding the lifecycle), copied for drawing (`Session::activity`). At most 400
+  lines; a running call outlasts finished lines when it is full. A new conversation id
+  adds a mark and starts the call count over, the old lines stay; the same id again (a
+  compaction) changes nothing. `agent_watch` calls `wake_ui` after tool events, since
+  they change nothing else on screen.
+- **A pane is a terminal or a log** (`PaneData::body`, `PaneBody::Term | Log`).
+  Everything that drives a shell goes through `PaneData::term()`, which is None for a
+  log, so typing, paste, attach, find, the overview, the tab dot, presize, the banner and
+  web access all skip log panes. A log follows a terminal by `history_id` (kept across a
+  reconnect and a shell switch, so a log follows every conversation there).
+- **Placed where asked, moved like any pane.** The header button opens a chooser
+  (`activity_log::Popup`, `State::log_popup`) and the context menu a row of four arrows
+  (`menu_direction_row`); `activity_log::place` splits the terminal and swaps the two for
+  left or above, the terminal keeping 62%. Ctrl+Shift+G opens on the right. All of it
+  only for a terminal running Claude (`activity_log::offered`), or to show its log.
+- **Which terminal a log follows** is chosen from the log header's link button, a menu of
+  the same popup sized to its longest entry, not an iced `pick_list`: a pick_list's
+  options are as wide as its closed control, so a narrow pane got a cramped list or a
+  control over the title. The header drops the button's word, then the name, then its
+  icon as the pane narrows (`HEADER_*_MIN`), from the pane width `main_view` passes in.
+- **Move Pane** (every pane's menu, `move_pane_rows`): a row per neighbour
+  (`pane_grid::State::adjacent`). Swap (`move_pane`) trades places, the split's ratio
+  turned too when the two share a split (`shared_split`), so each keeps its size. Join
+  (`join_pane`, `Message::JoinPane`) closes the pane and splits the neighbour on the
+  chosen edge with the pane's own `PaneData`, so a terminal moves with its session; its
+  pane id changes, which the handler hands to `focus`. Anything else holding a pane id
+  across a join (a scheduled `WheelSettled`) finds no pane and does nothing.
+- **Linked by colour.** `activity_log::LINK_COLORS` avoids the colours that already mean
+  something in a header (azure, amber, green, violet, magenta); the first unused one goes
+  to a new log, and a log switched to a terminal another log follows takes that colour.
+  The pill in each header names the other pane and goes to it on a click.
+- **Drawn as rich text, one per side of a line** (`rich_text` spans: Cascadia Mono for
+  the text, the bundled "Symbols Nerd Font Mono" for the icons, registered with iced in
+  `main`), so a long log stays cheap to lay out. An icon's trailing space is a span in the
+  mono font: the icon font's space is narrower and the columns would not line up. The
+  clock is local time from the OS offset (`localtime_r`, `GetLocalTime`).
+- **Saved as an `activity_log` field on `SavedNode::Leaf`** (`map` is read as an alias,
+  what the unreleased first version wrote), not a variant: `SavedNode` is externally
+  tagged, so a new variant would make an older build drop the whole layout; as a field an
+  older build restores the log as a plain terminal.
+- **True idle.** The log asks for no clock. A line arrives on a hook event, and a running
+  call's elapsed time moves only with the tick a working agent already has; otherwise it
+  is a still. Measured: 0.0% CPU with a log on screen once the calls stopped.
+- **Not there yet:** the context window (no hook carries token usage; it would need the
+  transcript), remote Claude (no hooks over SSH), and Copilot and Codex (their adapters
+  emit no tool events).
+- **To look at it from a session without Screen Recording rights**, a temporary hook on
+  `iced::window::screenshot` saving PNGs with `tiny_skia::Pixmap::save_png` works, and
+  appending `{"v":1,"agent":"claude","ev":"bound",...}`, then `"tool"` / `"tool_end"`
+  lines to `<data>/agent-events/<pane id>.jsonl` of an isolated run fills the log
+  without an agent (the first pane's id is 1). A test layout saved after that remembers
+  the pane as a Claude pane and relaunches `claude` on the next run; start from a fresh
+  `session.json` each time.
+
 ## Claude usage bars: a webview in a helper process
 
 The titlebar meters (5h, 7d, per-model weekly caps) come from claude.ai's own usage API,

@@ -170,8 +170,9 @@ pub fn update(state: &mut State, msg: Msg) -> Task<Message> {
             if state.web.identity.is_none() {
                 load_identity(state);
             }
-            let started = match (&state.web.identity, state.active().panes.get(pane)) {
-                (Some(identity), Some(data)) => {
+            let terminal = state.active().panes.get(pane).and_then(|d| Some((d, d.term()?)));
+            let started = match (&state.web.identity, terminal) {
+                (Some(identity), Some((data, session))) => {
                     hub.set_password_hash(&state.settings.web_share.password_hash);
                     let listen = web::Listen {
                         bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -179,7 +180,7 @@ pub fn update(state: &mut State, msg: Msg) -> Task<Message> {
                         tls: identity.tls.clone(),
                     };
                     let mode = if read_only { Mode::ReadOnly } else { Mode::Write };
-                    hub.start_share(&data.history_id, data.session.term(), mode, &listen).map(|_| ())
+                    hub.start_share(&data.history_id, session.term(), mode, &listen).map(|_| ())
                 }
                 (None, _) => Err(state.web.identity_error.clone().unwrap_or_else(|| "No certificate.".to_string())),
                 (_, None) => Ok(()),
@@ -215,8 +216,8 @@ pub fn update(state: &mut State, msg: Msg) -> Task<Message> {
                 // A mouse report goes straight to the program, as one made in the pane
                 // does: it is not typing, and the bookkeeping of typing must not see it.
                 if is_mouse_report(&bytes) {
-                    if let Some(p) = ws.panes.get_mut(pane) {
-                        p.session.write(&bytes);
+                    if let Some(s) = ws.panes.get_mut(pane).and_then(|d| d.term_mut()) {
+                        s.write(&bytes);
                     }
                 } else {
                     type_into(ws, pane, &bytes, name_sessions);
@@ -325,7 +326,8 @@ pub fn sync(state: &mut State) {
         for key in hub.keys() {
             let term = pane_of(state, &key)
                 .and_then(|(i, pane)| state.workspaces[i].panes.get(pane))
-                .map(|data| data.session.term());
+                .and_then(|data| data.term())
+                .map(|s| s.term());
             match term {
                 Some(term) if !hub.is_bound_to(&key, &term) => hub.rebind(&key, term),
                 Some(_) => {}

@@ -83,7 +83,7 @@ pub fn run(state: &mut State) {
     let Some(frame) = FIRST_FRAME.get() else { return };
     state.presized = true;
     let drawn = state.workspaces.iter().enumerate().find_map(|(wi, ws)| {
-        let (pane, _) = ws.panes.iter().find(|(_, d)| d.session.id() == frame.id)?;
+        let (pane, _) = ws.panes.iter().find(|(_, d)| d.term().is_some_and(|s| s.id() == frame.id))?;
         Some((wi, *pane))
     });
     let Some((drawn_ws, drawn_pane)) = drawn else { return };
@@ -106,11 +106,11 @@ pub fn run(state: &mut State) {
             continue;
         }
         let regions = regions_of(ws);
-        for (pane, d) in ws.panes.iter() {
+        for (pane, s) in ws.panes.iter().filter_map(|(p, d)| Some((p, d.term()?))) {
             let Some(r) = regions.get(pane) else { continue };
             let terminal = iced::Size::new(r.width - chrome.width, r.height - chrome.height);
             let want = cells(terminal, frame.scale, frame.cell);
-            let have = d.session.term().lock().map(|t| t.size()).ok();
+            let have = s.term().lock().map(|t| t.size()).ok();
             if have == Some(want) {
                 continue;
             }
@@ -121,12 +121,12 @@ pub fn run(state: &mut State) {
                 if debug {
                     arbiter_native::debug::debug_log(&format!(
                         "presize: pane {} is {have:?} on screen, worked out as {want:?}",
-                        d.session.id()
+                        s.id()
                     ));
                 }
                 continue;
             }
-            d.session.presize(want.0 as u16, want.1 as u16);
+            s.presize(want.0 as u16, want.1 as u16);
             sized += 1;
         }
     }

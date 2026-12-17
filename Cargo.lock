@@ -159,6 +159,7 @@ dependencies = [
  "hyper-util",
  "iced",
  "iced_winit",
+ "libc",
  "muda",
  "notify-debouncer-mini",
  "objc2 0.5.2",

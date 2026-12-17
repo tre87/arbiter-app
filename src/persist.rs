@@ -108,7 +108,28 @@ pub enum SavedNode {
         /// failing the whole layout.
         #[serde(default, deserialize_with = "lenient_agent", skip_serializing_if = "Option::is_none")]
         agent: Option<SavedAgent>,
+        /// Set for an activity log pane rather than a terminal. A field and not a variant
+        /// of its own: an older build reads the leaf as a terminal and gets a shell there,
+        /// where an unknown variant would fail its whole layout. `map` is what the
+        /// unreleased first version wrote.
+        #[serde(default, alias = "map", deserialize_with = "lenient_log", skip_serializing_if = "Option::is_none")]
+        activity_log: Option<SavedLog>,
     },
+}
+
+/// An activity log pane: the terminal it follows and its link colour.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SavedLog {
+    /// The followed terminal's `history_id`.
+    #[serde(default)]
+    pub follows: Option<String>,
+    #[serde(default)]
+    pub color: u8,
+}
+
+fn lenient_log<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SavedLog>, D::Error> {
+    let value: Option<serde_json::Value> = Option::deserialize(d)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// Which agent a saved pane was running, and which conversation to bring back.
@@ -605,6 +626,7 @@ mod tests {
                             remote_claude: false,
                             remote_session: None,
                             agent: None,
+                            activity_log: None,
                         }),
                         b: Box::new(SavedNode::Leaf {
                             name: "Terminal 2".into(),
@@ -621,6 +643,7 @@ mod tests {
                             remote_claude: true,
                             remote_session: Some("abc-123".into()),
                             agent: None,
+                            activity_log: None,
                         }),
                     },
                     explorer: Some(SavedExplorer {
@@ -654,6 +677,7 @@ mod tests {
                         remote_claude: false,
                         remote_session: None,
                         agent: None,
+                        activity_log: None,
                     },
                 },
             ],
@@ -870,6 +894,7 @@ mod tests {
             remote_claude: false,
             remote_session: None,
             agent: Some(SavedAgent { kind: crate::agent::AgentKind::Claude, session: Some("sid-1".into()), remote: false }),
+            activity_log: None,
         };
         let json = serde_json::to_string(&written).unwrap();
         assert!(json.contains(r#""agent":{"kind":"claude""#), "{json}");
@@ -892,8 +917,39 @@ mod tests {
             remote_claude: false,
             remote_session: None,
             agent: None,
+            activity_log: None,
         };
-        assert!(!serde_json::to_string(&plain).unwrap().contains("agent"));
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("agent"));
+        assert!(!json.contains("activity_log"), "a terminal writes no `activity_log` key");
+    }
+
+    // An activity log pane comes back as one, also from the first version's `map` key; one
+    // this build cannot read costs the leaf its log (it becomes a terminal), never the
+    // layout.
+    #[test]
+    fn a_log_pane_round_trips_and_a_bad_one_is_a_terminal() {
+        let saved = SavedLog { follows: Some("h1".into()), color: 3 };
+        for key in ["activity_log", "map"] {
+            let json = format!(
+                r#"{{"Leaf":{{"name":"Activity log","shell":"PowerShell","cwd":null,"history_id":"h2",
+                   "{key}":{{"follows":"h1","color":3}}}}}}"#
+            );
+            let node: SavedNode = serde_json::from_str(&json).unwrap();
+            let SavedNode::Leaf { activity_log, .. } = &node else { panic!("a leaf") };
+            assert_eq!(activity_log.as_ref(), Some(&saved), "{key}");
+            let written = serde_json::to_string(&node).unwrap();
+            assert!(written.contains(r#""activity_log":"#), "{written}");
+            let SavedNode::Leaf { activity_log: again, .. } = serde_json::from_str(&written).unwrap() else {
+                panic!("a leaf")
+            };
+            assert_eq!(again, Some(saved.clone()));
+        }
+        let bad = r#"{"Leaf":{"name":"T","shell":"PowerShell","cwd":null,"activity_log":"what"}}"#;
+        let SavedNode::Leaf { activity_log, .. } = serde_json::from_str::<SavedNode>(bad).unwrap() else {
+            panic!("a leaf")
+        };
+        assert_eq!(activity_log, None);
     }
 
     // Out of the box, and for a save from before the setting: Claude on, the experimental

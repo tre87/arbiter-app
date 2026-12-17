@@ -534,8 +534,8 @@ fn boot_git_tasks(state: &State) -> Vec<Task<Message>> {
 /// an animation and read as Claude working, which then "finishes" a couple of seconds
 /// later. Only the active workspace is affected: nothing else is being laid out.
 pub fn suppress_reflow(state: &State) {
-    for (_, d) in state.active().panes.iter() {
-        d.session.suppress_activity(REFLOW_SUPPRESS_MS);
+    for s in state.active().panes.iter().filter_map(|(_, d)| d.term()) {
+        s.suppress_activity(REFLOW_SUPPRESS_MS);
     }
 }
 
@@ -672,7 +672,8 @@ pub fn update(state: &mut State, msg: Msg) -> Task<Message> {
             let start = ws
                 .panes
                 .get(ws.focus)
-                .and_then(|p| p.session.cwd())
+                .and_then(|p| p.term())
+                .and_then(|s| s.cwd())
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
                 .or_else(dirs::home_dir);
@@ -1886,7 +1887,7 @@ fn send_to_agent(state: &mut State) -> Task<Message> {
         .active()
         .panes
         .iter()
-        .filter(|(_, d)| d.session.agent_running())
+        .filter(|(_, d)| d.term().is_some_and(|s| s.agent_running()))
         .map(|(p, d)| (*p, d.name.clone(), pane_where(d)))
         .collect();
     if claude.len() == 1 {
@@ -1899,6 +1900,7 @@ fn send_to_agent(state: &mut State) -> Task<Message> {
             .active()
             .panes
             .iter()
+            .filter(|(_, d)| d.term().is_some())
             .map(|(p, d)| (*p, d.name.clone(), pane_where(d)))
             .collect()
     } else {
@@ -1912,8 +1914,8 @@ fn send_to_agent(state: &mut State) -> Task<Message> {
 }
 
 fn pane_where(d: &PaneData) -> String {
-    let mut s = d.session.cwd().unwrap_or_default();
-    if d.session.is_remote() {
+    let mut s = d.term().and_then(|t| t.cwd()).unwrap_or_default();
+    if d.term().is_some_and(|t| t.is_remote()) {
         s = if s.is_empty() { "(remote)".into() } else { format!("{s} (remote)") };
     }
     s

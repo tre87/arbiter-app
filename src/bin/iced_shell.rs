@@ -39,6 +39,8 @@ use arbiter_native::term::{MouseModes, SelectKind};
 #[cfg(feature = "usage-helper")]
 mod usage_helper;
 
+/// The activity log pane: what a terminal's agent is doing, linked to it by colour.
+mod activity_log;
 /// Per-file-type icons for the explorer tree (MDI paths + colours).
 mod file_icons;
 /// The file explorer pane and the editor it opens files into.
@@ -69,12 +71,51 @@ enum ShellKind {
 }
 
 struct PaneData {
-    session: Session,
+    body: PaneBody,
     name: String,
     shell: ShellKind,
     /// Stable id keying this terminal's private command-history file (persisted in
-    /// the saved leaf), so each terminal keeps its own history across relaunch.
+    /// the saved leaf), so each terminal keeps its own history across relaunch. A log
+    /// pane has one too, unused for history; logs follow a terminal by it.
     history_id: String,
+}
+
+/// What a pane shows: a terminal, or an activity log of one (`activity_log`).
+enum PaneBody {
+    Term(Session),
+    Log(activity_log::LogPane),
+}
+
+impl PaneData {
+    /// The terminal, None for a log pane. Everything that drives a shell goes through
+    /// here, so a log pane is skipped wherever a terminal is meant.
+    fn term(&self) -> Option<&Session> {
+        match &self.body {
+            PaneBody::Term(s) => Some(s),
+            PaneBody::Log(_) => None,
+        }
+    }
+
+    fn term_mut(&mut self) -> Option<&mut Session> {
+        match &mut self.body {
+            PaneBody::Term(s) => Some(s),
+            PaneBody::Log(_) => None,
+        }
+    }
+
+    fn log(&self) -> Option<&activity_log::LogPane> {
+        match &self.body {
+            PaneBody::Log(l) => Some(l),
+            PaneBody::Term(_) => None,
+        }
+    }
+
+    fn log_mut(&mut self) -> Option<&mut activity_log::LogPane> {
+        match &mut self.body {
+            PaneBody::Log(l) => Some(l),
+            PaneBody::Term(_) => None,
+        }
+    }
 }
 
 struct Workspace {
@@ -93,7 +134,7 @@ impl Workspace {
     fn new(name: String) -> Self {
         let history_id = new_history_id();
         let first_pane = PaneData {
-            session: spawn_session(None, None, &history_id),
+            body: PaneBody::Term(spawn_session(None, None, &history_id)),
             name: "Terminal 1".to_string(),
             shell: ShellKind::PowerShell,
             history_id,
@@ -255,6 +296,9 @@ struct State {
     modifiers: iced::keyboard::Modifiers,
     /// Open terminal right-click context menu (target pane + anchor position).
     term_menu: Option<TermMenu>,
+    /// An activity log header button's menu (where a log opens, which terminal it
+    /// follows), while open.
+    log_popup: Option<activity_log::Popup>,
     /// Open workspace-tab right-click context menu (tab index + anchor position).
     ws_tab_menu: Option<WsTabMenu>,
     /// The pane (terminal) being renamed via the context menu, with its edit buffer.
@@ -634,6 +678,8 @@ enum Message {
     /// Everything the file explorer and the editor do, nested so this enum grows
     /// by one variant rather than forty (see `files_pane::Msg`).
     Files(files_pane::Msg),
+    /// Opening, linking and showing activity log panes (see `activity_log::Msg`).
+    ActivityLog(activity_log::Msg),
     Tick,
     /// No-op whose only purpose is to make iced redraw — sent by the terminal-output
     /// wake (a PTY reader produced output) so the grid renders without polling.
@@ -642,6 +688,11 @@ enum Message {
     Focus(pane_grid::Pane),
     SplitRight,
     SplitDown,
+    /// Swap a pane of the active workspace with its neighbour on that side (the context
+    /// menu's Move Pane).
+    MovePane(pane_grid::Pane, pane_grid::Direction),
+    /// Put a pane on that edge of its neighbour on that side, as a column or a row with it.
+    JoinPane(pane_grid::Pane, pane_grid::Direction, pane_grid::Edge),
     Close,
     Resized(pane_grid::ResizeEvent),
     NewWorkspace,
@@ -1077,10 +1128,15 @@ fn saved_to_config(
             credential_kind,
             credential_detail,
             remote_cwd,
+            activity_log,
             ..
         } => {
             // Old saves (pre-history) have no id → a fresh one, i.e. an empty history.
             let history_id = history_id.unwrap_or_else(new_history_id);
+            if let Some(l) = activity_log {
+                let body = PaneBody::Log(activity_log::LogPane { follows: l.follows, color: l.color });
+                return pane_grid::Configuration::Pane(PaneData { body, name, shell: ShellKind::PowerShell, history_id });
+            }
             // An agent on a far host reports nothing here that the queue could wait for.
             let local_agent = startup_cmd.is_none() && agent.as_ref().is_some_and(|a| !a.remote);
             let rank = match (focused, local_agent) {
@@ -1101,7 +1157,7 @@ fn saved_to_config(
                 remote_cwd.as_deref(),
                 rank,
             );
-            pane_grid::Configuration::Pane(PaneData { session, name, shell: kind, history_id })
+            pane_grid::Configuration::Pane(PaneData { body: PaneBody::Term(session), name, shell: kind, history_id })
         }
     }
 }
@@ -1113,13 +1169,13 @@ fn saved_to_config(
 fn connections_needing_secret(workspaces: &[Workspace], vault: &Vault) -> Vec<Connection> {
     let mut out: Vec<Connection> = Vec::new();
     for ws in workspaces {
-        for (_, d) in ws.panes.iter() {
-            let Some(cmd) = d.session.startup_cmd() else { continue };
-            let prompts = d.session.prompts_for_credential();
+        for s in ws.panes.iter().filter_map(|(_, d)| d.term()) {
+            let Some(cmd) = s.startup_cmd() else { continue };
+            let prompts = s.prompts_for_credential();
             if prompts == Some(false) || vault.contains(&cmd) {
                 continue;
             }
-            let prompt = d.session.credential_prompt();
+            let prompt = s.credential_prompt();
             match out.iter_mut().find(|c| c.cmd == cmd) {
                 // Another pane on the same connection may know what it asks for.
                 Some(c) => c.prompt = c.prompt.take().or(prompt),
@@ -1163,20 +1219,21 @@ fn restored_focus(layout: &pane_grid::Node, saved: Option<usize>) -> Option<pane
 /// (command, directory, agent) triples already resuming, so two panes in one directory
 /// cannot both attach to the same most-recent conversation.
 fn connect_pane(d: &mut PaneData, vault: &Vault, claimed: &mut HashSet<(String, String, AgentKind)>) {
-    let Some(cmd) = d.session.startup_cmd() else { return };
+    let Some(s) = d.term_mut() else { return };
+    let Some(cmd) = s.startup_cmd() else { return };
     if let Some(secret) = vault.arm_copy(&cmd) {
-        d.session.arm_credential(secret);
+        s.arm_credential(secret);
     }
-    let resume = d.session.take_remote_pending();
-    if let Some(dir) = d.session.remote_cwd() {
+    let resume = s.take_remote_pending();
+    if let Some(dir) = s.remote_cwd() {
         // With its conversation known the pane resumes exactly that and contends with
         // nobody; without one, continue-last takes the directory's most recent, which two
         // panes must not both claim.
-        let session = d.session.remote_session();
+        let session = s.remote_session();
         let resume = resume.filter(|k| session.is_some() || claimed.insert((cmd.clone(), dir.clone(), *k)));
-        d.session.set_followup(&dir, resume, session.as_deref());
+        s.set_followup(&dir, resume, session.as_deref());
     }
-    d.session.queue_startup_cmd(&cmd);
+    s.queue_startup_cmd(&cmd);
 }
 
 /// Let every held connection run (see `spawn_restored`), each pane armed from the vault,
@@ -1190,8 +1247,9 @@ fn release_connections(state: &mut State, skipped: &HashSet<String>) {
         leaf_panes(ws.panes.layout(), &mut panes);
         for pane in panes {
             let Some(d) = ws.panes.get_mut(pane) else { continue };
-            if d.session.startup_cmd().is_some_and(|cmd| skipped.contains(&cmd)) {
-                d.session.dismiss_connection();
+            let Some(s) = d.term() else { continue };
+            if s.startup_cmd().is_some_and(|cmd| skipped.contains(&cmd)) {
+                s.dismiss_connection();
             } else {
                 connect_pane(d, vault, &mut claimed);
             }
@@ -1213,7 +1271,7 @@ fn close_exited_panes(state: &mut State) {
         let clean: Vec<pane_grid::Pane> = ws
             .panes
             .iter()
-            .filter(|(_, d)| d.session.exited() && d.session.exit_status() == Some(0))
+            .filter(|(_, d)| d.term().is_some_and(|s| s.exited() && s.exit_status() == Some(0)))
             .map(|(p, _)| *p)
             .collect();
         let mut remove_ws = false;
@@ -1254,7 +1312,7 @@ fn reconnect_pane(state: &mut State, ws_idx: usize, pane: pane_grid::Pane) {
     let State { workspaces, vault, .. } = state;
     let Some(ws) = workspaces.get_mut(ws_idx) else { return };
     let Some(data) = ws.panes.get_mut(pane) else { return };
-    let s = &data.session;
+    let Some(s) = data.term() else { return };
     if s.exited() || s.is_remote() || s.shell_idle() != Some(true) {
         let cmd = s.startup_cmd();
         let cwd = s.cwd().filter(|d| std::path::Path::new(d).is_dir());
@@ -1268,31 +1326,34 @@ fn reconnect_pane(state: &mut State, ws_idx: usize, pane: pane_grid::Pane) {
             ShellKind::GitBash => git_bash,
             ShellKind::PowerShell => None,
         };
-        // Assigning over `data.session` drops the old one, and with it its child, master
-        // PTY and reader thread.
-        data.session = spawn_session(shell_arg.as_deref(), cwd.as_deref(), &hid);
+        // Assigning over the pane's session drops the old one, and with it its child,
+        // master PTY and reader thread.
+        let session = spawn_session(shell_arg.as_deref(), cwd.as_deref(), &hid);
         if let Some(c) = cmd.as_deref() {
-            data.session.set_startup_cmd(c);
+            session.set_startup_cmd(c);
         }
-        data.session.set_prompts_for_credential(prompts);
+        session.set_prompts_for_credential(prompts);
         let (kind, detail) = credential.map(|(k, d)| (Some(k), Some(d))).unwrap_or((None, None));
-        data.session.seed_credential_prompt(kind, detail.as_deref());
-        data.session.seed_remote_cwd(remote_cwd.as_deref());
-        data.session.seed_remote_agent(remote_agent);
-        data.session.seed_remote_session(remote_session.as_deref());
+        session.seed_credential_prompt(kind, detail.as_deref());
+        session.seed_remote_cwd(remote_cwd.as_deref());
+        session.seed_remote_agent(remote_agent);
+        session.seed_remote_session(remote_session.as_deref());
+        data.body = PaneBody::Term(session);
     }
     // Asked for by hand, so a Skip from the dialog no longer applies.
-    data.session.undismiss();
+    if let Some(s) = data.term() {
+        s.undismiss();
+    }
     connect_pane(data, vault, &mut HashSet::new());
 }
 
 /// A pane's connection command and what is known about its prompting.
 fn connection_of(state: &State, ws: usize, pane: pane_grid::Pane) -> Option<Connection> {
-    let d = state.workspaces.get(ws)?.panes.get(pane)?;
+    let s = state.workspaces.get(ws)?.panes.get(pane)?.term()?;
     Some(Connection {
-        cmd: d.session.startup_cmd()?,
-        prompts: d.session.prompts_for_credential(),
-        prompt: d.session.credential_prompt(),
+        cmd: s.startup_cmd()?,
+        prompts: s.prompts_for_credential(),
+        prompt: s.credential_prompt(),
     })
 }
 
@@ -1332,8 +1393,8 @@ fn connect_answer(state: &mut State, use_secrets: bool) -> Task<Message> {
         ConnectKind::Reconnect { ws, pane } => {
             if skipped.is_empty() {
                 reconnect_pane(state, ws, pane);
-            } else if let Some(d) = state.workspaces.get(ws).and_then(|w| w.panes.get(pane)) {
-                d.session.dismiss_connection();
+            } else if let Some(s) = state.workspaces.get(ws).and_then(|w| w.panes.get(pane)).and_then(|d| d.term()) {
+                s.dismiss_connection();
             }
             save_session(state);
         }
@@ -1349,8 +1410,9 @@ fn connect_answer(state: &mut State, use_secrets: bool) -> Task<Message> {
                 .workspaces
                 .get(ws)
                 .and_then(|w| w.panes.get(pane))
+                .and_then(|d| d.term())
                 .zip(state.vault.arm_copy(&row.cmd))
-                .is_some_and(|(d, secret)| d.session.send_credential_now(secret));
+                .is_some_and(|(s, secret)| s.send_credential_now(secret));
             if !sent {
                 reconnect_pane(state, ws, pane);
             }
@@ -1372,11 +1434,11 @@ fn poll_connection_signals(state: &mut State) -> Task<Message> {
     let mut retry = Vec::new();
     let mut reask = None;
     for (wi, ws) in state.workspaces.iter().enumerate() {
-        for (pane, d) in ws.panes.iter() {
-            if d.session.take_retry_wanted() {
+        for (pane, s) in ws.panes.iter().filter_map(|(p, d)| Some((p, d.term()?))) {
+            if s.take_retry_wanted() {
                 retry.push((wi, *pane));
             }
-            if d.session.take_reask_wanted() && reask.is_none() {
+            if s.take_reask_wanted() && reask.is_none() {
                 reask = Some((wi, *pane));
             }
         }
@@ -1447,11 +1509,12 @@ fn node_to_saved(grid: &pane_grid::State<PaneData>, node: &pane_grid::Node) -> p
         },
         pane_grid::Node::Pane(pane) => {
             let data = grid.get(*pane);
-            let remote = data.filter(|d| !d.session.dismissed());
-            let local = data.and_then(|d| d.session.local_agent());
-            let resumable = data.and_then(|d| d.session.resumable_session());
-            let far = remote.and_then(|d| d.session.remote_agent());
-            let far_session = remote.and_then(|d| d.session.remote_session());
+            let term = data.and_then(|d| d.term());
+            let remote = term.filter(|s| !s.dismissed());
+            let local = term.and_then(|s| s.local_agent());
+            let resumable = term.and_then(|s| s.resumable_session());
+            let far = remote.and_then(|s| s.remote_agent());
+            let far_session = remote.and_then(|s| s.remote_session());
             let session_of = |kind: AgentKind| resumable.clone().filter(|(k, _)| *k == kind).map(|(_, id)| id);
             // A connection's far agent is what a remote pane brings back; the local one
             // only matters for a pane that is not remote.
@@ -1467,21 +1530,24 @@ fn node_to_saved(grid: &pane_grid::State<PaneData>, node: &pane_grid::Node) -> p
                     Some(ShellKind::GitBash) => persist::SavedShell::GitBash,
                     _ => persist::SavedShell::PowerShell,
                 },
-                cwd: data.and_then(|d| d.session.cwd()),
+                cwd: term.and_then(|s| s.cwd()),
                 // The 1.6 fields, still written for Claude so a downgrade relaunches it.
                 claude_running: claude(local),
                 claude_session: session_of(AgentKind::Claude),
                 history_id: data.map(|d| d.history_id.clone()),
                 // A dismissed connection (Skip in the sign-in dialog, never brought back)
                 // is saved as the plain local pane it now is: nothing to replay next time.
-                startup_cmd: remote.and_then(|d| d.session.startup_cmd()),
-                prompts_for_credential: remote.and_then(|d| d.session.prompts_for_credential()),
-                credential_kind: remote.and_then(|d| d.session.credential_prompt()).map(|(k, _)| k),
-                credential_detail: remote.and_then(|d| d.session.credential_prompt()).map(|(_, who)| who),
-                remote_cwd: remote.and_then(|d| d.session.remote_cwd()),
+                startup_cmd: remote.and_then(|s| s.startup_cmd()),
+                prompts_for_credential: remote.and_then(|s| s.prompts_for_credential()),
+                credential_kind: remote.and_then(|s| s.credential_prompt()).map(|(k, _)| k),
+                credential_detail: remote.and_then(|s| s.credential_prompt()).map(|(_, who)| who),
+                remote_cwd: remote.and_then(|s| s.remote_cwd()),
                 remote_claude: claude(far),
                 remote_session: far_session.filter(|_| claude(far)),
                 agent,
+                activity_log: data
+                    .and_then(|d| d.log())
+                    .map(|l| persist::SavedLog { follows: l.follows.clone(), color: l.color }),
             }
         }
     }
@@ -1763,6 +1829,7 @@ fn dismiss_top_overlay(state: &mut State) -> bool {
     if state.explorer_prompt.is_some() { take!(state.explorer_prompt) }
     if state.explorer_delete.is_some() { take!(state.explorer_delete) }
     if state.term_menu.is_some() { take!(state.term_menu) }
+    if state.log_popup.is_some() { take!(state.log_popup) }
     if state.editor_menu.is_some() { take!(state.editor_menu) }
     if state.explorer_menu.is_some() { take!(state.explorer_menu) }
     if state.ws_tab_menu.is_some() { take!(state.ws_tab_menu) }
@@ -1784,9 +1851,10 @@ fn dismiss_top_overlay(state: &mut State) -> bool {
 /// keyboard types into the focused pane through here, and a browser into a shared one
 /// (`web_share_ui`). `bytes` is matched whole, so it must be one key event, not a run.
 fn type_into(ws: &mut Workspace, pane: pane_grid::Pane, bytes: &[u8], name_sessions: bool) {
-    let Some(p) = ws.panes.get_mut(pane) else { return };
+    // A map pane takes no typing.
+    let Some(s) = ws.panes.get_mut(pane).and_then(|d| d.term_mut()) else { return };
     // Typing returns the view to the live bottom + clears selection.
-    if let Ok(mut t) = p.session.term().lock() {
+    if let Ok(mut t) = s.term().lock() {
         t.scroll_to_bottom();
         t.clear_selection();
     }
@@ -1796,15 +1864,15 @@ fn type_into(ws: &mut Workspace, pane: pane_grid::Pane, bytes: &[u8], name_sessi
     // and re-emit a stale ✻, so suppress briefly so a burst can't pair into a
     // false "working". Plain typing is left alone (no delay anywhere).
     match bytes {
-        b"\r" => p.session.clear_suppression(),
-        b"\n" | b"\x1b[Z" => p.session.suppress_activity(EDIT_KEY_SUPPRESS_MS),
-        b"\x1b" | b"\x03" => p.session.note_interrupt(),
+        b"\r" => s.clear_suppression(),
+        b"\n" | b"\x1b[Z" => s.suppress_activity(EDIT_KEY_SUPPRESS_MS),
+        b"\x1b" | b"\x03" => s.note_interrupt(),
         _ => {}
     }
     // Track the typed line so a remote pane can remember the ssh command
     // that built it (see `Session::startup_cmd`). Only real keystrokes go
     // through here, which is why it isn't done inside `write`.
-    p.session.note_typed(bytes);
+    s.note_typed(bytes);
     // Enter in a far shell: the command as the SCREEN shows it (completed,
     // recalled) is what Arbiter reads a `cd` or an agent launch from, and a
     // bare launch gets its conversation named before the Enter goes through
@@ -1813,21 +1881,20 @@ fn type_into(ws: &mut Workspace, pane: pane_grid::Pane, bytes: &[u8], name_sessi
         // Also the cheapest way to know the user is opening a chooser
         // themselves: `/model` and friends report through no hook, and
         // draw the footer a real prompt draws.
-        let profile = p.session.agent().map(|a| a.screen());
-        let (row, slash) = p
-            .session
+        let profile = s.agent().map(|a| a.screen());
+        let (row, slash) = s
             .term()
             .lock()
             .map(|t| (t.cursor_row_text(), profile.is_some_and(|pr| t.input_row_is_slash(pr))))
             .unwrap_or_default();
         if slash {
-            p.session.note_slash_command();
+            s.note_slash_command();
         }
-        if let Some(completion) = p.session.on_remote_enter(&row, name_sessions) {
-            p.session.write(&completion);
+        if let Some(completion) = s.on_remote_enter(&row, name_sessions) {
+            s.write(&completion);
         }
     }
-    p.session.write(bytes);
+    s.write(bytes);
 }
 
 /// Every message, then bring the banners in line with whatever it changed.
@@ -1847,6 +1914,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
 fn update_app(state: &mut State, message: Message) -> Task<Message> {
     match message {
         Message::Files(m) => return files_pane::update(state, m),
+        Message::ActivityLog(m) => return activity_log::update(state, m),
         Message::Banner(m) => return banner_preview::update(state, m),
         Message::Web(m) => return web_share_ui::update(state, m),
         // A no-op: processing any message makes iced redraw, which is the whole point
@@ -1986,16 +2054,16 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             // the kitty Shift+Enter); a plain shell would echo those bytes as garbage,
             // so send a normal CR there instead.
             let ws = state.active_mut();
-            if let Some(p) = ws.panes.get_mut(ws.focus) {
-                if let Ok(mut t) = p.session.term().lock() {
+            if let Some(s) = ws.panes.get_mut(ws.focus).and_then(|d| d.term_mut()) {
+                if let Ok(mut t) = s.term().lock() {
                     t.scroll_to_bottom();
                 }
                 // Inserting a newline makes Windows ConPTY repaint the region and re-emit a
                 // stale ✻; suppress detection briefly so rapid Shift+Enter can't pair into a
                 // false "working". A subsequent Enter/submit clears it (see Message::Input).
-                p.session.suppress_activity(EDIT_KEY_SUPPRESS_MS);
-                let bytes: &[u8] = p.session.agent().map_or(b"\r", |a| a.shift_enter());
-                p.session.write(bytes);
+                s.suppress_activity(EDIT_KEY_SUPPRESS_MS);
+                let bytes: &[u8] = s.agent().map_or(b"\r", |a| a.shift_enter());
+                s.write(bytes);
             }
         }
         Message::Focus(pane) => {
@@ -2021,6 +2089,26 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             let cwd = split_start_dir(state);
             split(state.active_mut(), pane_grid::Axis::Horizontal, cwd);
             save_session(state);
+        }
+        Message::MovePane(pane, direction) => {
+            state.term_menu = None;
+            // Both panes change size, and with it their PTYs (see `suppress_reflow`).
+            files_pane::suppress_reflow(state);
+            let ws = state.active_mut();
+            if move_pane(&mut ws.panes, pane, direction) {
+                ws.focus = pane;
+                save_session(state);
+            }
+        }
+        Message::JoinPane(pane, direction, edge) => {
+            state.term_menu = None;
+            files_pane::suppress_reflow(state);
+            let ws = state.active_mut();
+            let joined = ws.panes.adjacent(pane, direction).and_then(|target| join_pane(&mut ws.panes, pane, target, edge));
+            if let Some(new) = joined {
+                ws.focus = new;
+                save_session(state);
+            }
         }
         Message::Close => {
             state.term_menu = None;
@@ -2404,8 +2492,8 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             if let Some(d) = state.active().panes.get(pane) {
                 let old = d.name.clone();
                 if let Some(repo) = d
-                    .session
-                    .cwd()
+                    .term()
+                    .and_then(|s| s.cwd())
                     .as_deref()
                     .and_then(arbiter_native::git::repo_root)
                     .map(|root| {
@@ -2567,8 +2655,8 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
         Message::ClearBuffer => {
             state.term_menu = None;
             let ws = state.active_mut();
-            if let Some(d) = ws.panes.get_mut(ws.focus) {
-                if let Ok(mut t) = d.session.term().lock() {
+            if let Some(s) = ws.panes.get(ws.focus).and_then(|d| d.term()) {
+                if let Ok(mut t) = s.term().lock() {
                     t.clear();
                 }
             }
@@ -2576,8 +2664,8 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
         Message::SelectAll => {
             state.term_menu = None;
             let ws = state.active_mut();
-            if let Some(d) = ws.panes.get_mut(ws.focus) {
-                if let Ok(mut t) = d.session.term().lock() {
+            if let Some(s) = ws.panes.get(ws.focus).and_then(|d| d.term()) {
+                if let Ok(mut t) = s.term().lock() {
                     t.select_all();
                 }
             }
@@ -2620,15 +2708,15 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
                 // must not reach the terminal hidden behind it.
             } else {
                 let ws = state.active_mut();
-                if let Some(p) = ws.panes.get_mut(ws.focus) {
-                    if let Ok(mut t) = p.session.term().lock() {
+                if let Some(s) = ws.panes.get_mut(ws.focus).and_then(|d| d.term_mut()) {
+                    if let Ok(mut t) = s.term().lock() {
                         t.scroll_to_bottom();
                         t.clear_selection();
                     }
                     // Escape never travels as `Message::Input`, so the interrupt
                     // bookkeeping `Input` does for Ctrl+C has to happen here too.
-                    p.session.note_interrupt();
-                    p.session.write(&[0x1b]);
+                    s.note_interrupt();
+                    s.write(&[0x1b]);
                 }
             }
         }
@@ -2640,8 +2728,8 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             if focus && ws.panes.get(pane).is_some() {
                 ws.focus = pane;
             }
-            if let Some(p) = ws.panes.get_mut(pane) {
-                p.session.write(&bytes);
+            if let Some(s) = ws.panes.get_mut(pane).and_then(|d| d.term_mut()) {
+                s.write(&bytes);
             }
         }
         Message::WheelReport(pane, bytes) => {
@@ -2652,14 +2740,11 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             // spinner-detection across the gesture (each notch extends the window). A
             // turn that's genuinely working still sustains itself.
             let ws = state.active_mut();
-            let Some(p) = ws.panes.get_mut(pane) else { return Task::none() };
-            p.session.suppress_activity(SCROLL_SUPPRESS_MS);
-            p.session.write(&bytes);
-            let nudge = p.session.agent().is_some_and(|a| a.wheel_nudge());
-            arbiter_native::debug::debug_log(&format!(
-                "wheel notch handed to pane {}: nudge={nudge}",
-                p.session.id()
-            ));
+            let Some(s) = ws.panes.get_mut(pane).and_then(|d| d.term_mut()) else { return Task::none() };
+            s.suppress_activity(SCROLL_SUPPRESS_MS);
+            s.write(&bytes);
+            let nudge = s.agent().is_some_and(|a| a.wheel_nudge());
+            arbiter_native::debug::debug_log(&format!("wheel notch handed to pane {}: nudge={nudge}", s.id()));
             // Claude's fullscreen UI stops animating its status row once the row has
             // scrolled out of view, and scrolling back does not resume it (see
             // `WheelSettled`). Once the gesture has settled, start checking on the pane;
@@ -2677,39 +2762,39 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             if gesture != state.wheel_nudge {
                 return Task::none();
             }
-            let Some(p) = state.active_mut().panes.get_mut(pane) else { return Task::none() };
+            let Some(s) = state.active_mut().panes.get_mut(pane).and_then(|d| d.term_mut()) else { return Task::none() };
             // Scrolled away from the bottom, Claude hides its status row on purpose, and a
             // repaint there could throw the reader's place away: nothing to do until the
             // gesture that brings the view back, which starts a chain of its own. Nor
             // unless a turn is working: only a working status row can freeze, and idle or
             // waiting on a prompt nothing animates, so every gesture read as frozen and
             // the repaint cleared and redrew the prompt, which raised its card again.
-            if !p.session.agent().is_some_and(|a| a.wheel_nudge())
-                || p.session.agent_scrolled()
-                || p.session.agent_status().lifecycle != Lifecycle::Working
+            if !s.agent().is_some_and(|a| a.wheel_nudge())
+                || s.agent_scrolled()
+                || s.agent_status().lifecycle != Lifecycle::Working
             {
                 return Task::none();
             }
-            let age = p.session.spinner_age_ms();
+            let age = s.spinner_age_ms();
             let frozen = age.map_or(true, |a| a >= WHEEL_FROZEN_MS);
             let mut nudged = nudged;
             if frozen {
                 // Either nudge makes Claude repaint its whole screen, static stars
                 // included: keep spinner-detection held off across it, as for the notches.
-                p.session.suppress_activity(SCROLL_SUPPRESS_MS);
+                s.suppress_activity(SCROLL_SUPPRESS_MS);
                 // A local Windows Claude never sees the pulse (node drops console focus
                 // records), so there the resize goes first rather than a check later.
-                let wants_focus = p.session.term().lock().map(|t| t.reports_focus()).unwrap_or(false)
-                    && (p.session.is_remote() || !cfg!(windows));
+                let wants_focus = s.term().lock().map(|t| t.reports_focus()).unwrap_or(false)
+                    && (s.is_remote() || !cfg!(windows));
                 match nudged {
                     0 if wants_focus => {
-                        p.session.hold_frames(Duration::from_millis(WHEEL_NUDGE_HOLD_MS));
-                        p.session.write(b"\x1b[O\x1b[I");
+                        s.hold_frames(Duration::from_millis(WHEEL_NUDGE_HOLD_MS));
+                        s.write(b"\x1b[O\x1b[I");
                         nudged = 1;
                     }
                     0 | 1 => {
-                        p.session.hold_frames(Duration::from_millis(WHEEL_NUDGE_HOLD_MS));
-                        p.session.nudge_resize();
+                        s.hold_frames(Duration::from_millis(WHEEL_NUDGE_HOLD_MS));
+                        s.nudge_resize();
                         nudged = 2;
                     }
                     _ => {}
@@ -2717,7 +2802,7 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             }
             arbiter_native::debug::debug_log(&format!(
                 "wheel check {check} on pane {}: spinner_age={age:?} frozen={frozen} nudged={nudged}",
-                p.session.id()
+                s.id()
             ));
             if nudged < 2 && check + 1 < WHEEL_CHECKS {
                 return Task::perform(
@@ -2892,7 +2977,7 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
                 Some(d) => format!("{} · {}", d.name, ws.name),
                 None => ws.name.clone(),
             };
-            let target = ws.panes.get(ws.focus).map(|d| d.session.id());
+            let target = ws.panes.get(ws.focus).and_then(|d| d.term()).map(|s| s.id());
             return raise_notification(state, "Arbiter notification".to_string(), body, target);
         }
         Message::ToastExpired(id) => {
@@ -2909,7 +2994,7 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             // of the taskbar if it was minimized.
             let found = gone.target.and_then(|session| {
                 state.workspaces.iter().enumerate().find_map(|(wi, ws)| {
-                    ws.panes.iter().find(|(_, d)| d.session.id() == session).map(|(p, _)| (wi, *p))
+                    ws.panes.iter().find(|(_, d)| d.term().is_some_and(|s| s.id() == session)).map(|(p, _)| (wi, *p))
                 })
             });
             if let Some((wi, pane)) = found {
@@ -3006,8 +3091,8 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             // resizes, each extending the window.
             if id == state.main_window {
                 for ws in &state.workspaces {
-                    for (_, d) in ws.panes.iter() {
-                        d.session.suppress_activity(500);
+                    for s in ws.panes.iter().filter_map(|(_, d)| d.term()) {
+                        s.suppress_activity(500);
                     }
                 }
             }
@@ -3233,8 +3318,8 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
                 return files_pane::update(state, files_pane::Msg::Copy);
             }
             let ws = state.active_mut();
-            if let Some(p) = ws.panes.get_mut(ws.focus) {
-                let text = if let Ok(mut t) = p.session.term().lock() {
+            if let Some(p) = ws.panes.get_mut(ws.focus).and_then(|d| d.term_mut()) {
+                let text = if let Ok(mut t) = p.term().lock() {
                     let s = t.selection_text();
                     if s.is_some() {
                         t.clear_selection();
@@ -3249,11 +3334,11 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
                         // ^C is real keyboard input → snap to the live bottom, like typing
                         // (Message::Input) does, so an interrupt while scrolled up jumps
                         // back to the prompt.
-                        if let Ok(mut t) = p.session.term().lock() {
+                        if let Ok(mut t) = p.term().lock() {
                             t.scroll_to_bottom();
                         }
-                        p.session.note_interrupt();
-                        p.session.write(b"\x03");
+                        p.note_interrupt();
+                        p.write(b"\x03");
                     }
                     None => {}
                 }
@@ -3279,16 +3364,16 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
             // resets — same as the web.)
             let git_bash = state.git_bash.clone();
             let ws = state.active_mut();
-            if let Some(data) = ws.panes.get_mut(pane) {
+            if let Some(data) = ws.panes.get_mut(pane).filter(|d| d.term().is_some()) {
                 let target = match data.shell {
                     ShellKind::PowerShell => git_bash.map(|p| (ShellKind::GitBash, Some(p))),
                     ShellKind::GitBash => Some((ShellKind::PowerShell, None)),
                 };
                 if let Some((kind, shell_arg)) = target {
-                    let cwd = data.session.cwd();
+                    let cwd = data.term().and_then(|s| s.cwd());
                     // Same pane → keep its history_id so its history carries across the switch.
                     let hid = data.history_id.clone();
-                    data.session = spawn_session(shell_arg.as_deref(), cwd.as_deref(), &hid);
+                    data.body = PaneBody::Term(spawn_session(shell_arg.as_deref(), cwd.as_deref(), &hid));
                     data.shell = kind;
                 }
             }
@@ -3320,15 +3405,15 @@ fn split_start_dir(state: &State) -> Option<String> {
         return None;
     }
     let ws = state.active();
-    let focused = ws.panes.get(ws.focus)?;
-    focused.session.cwd().filter(|dir| std::path::Path::new(dir).is_dir())
+    let focused = ws.panes.get(ws.focus)?.term()?;
+    focused.cwd().filter(|dir| std::path::Path::new(dir).is_dir())
 }
 
 fn split(ws: &mut Workspace, axis: pane_grid::Axis, cwd: Option<String>) {
     let name = ws.next_name();
     let history_id = new_history_id();
     let pane = PaneData {
-        session: spawn_session(None, cwd.as_deref(), &history_id),
+        body: PaneBody::Term(spawn_session(None, cwd.as_deref(), &history_id)),
         name,
         shell: ShellKind::PowerShell,
         history_id,
@@ -3398,8 +3483,7 @@ fn with_focused_term<R>(
     f: impl FnOnce(&mut arbiter_native::term::VtTerm) -> R,
 ) -> Option<R> {
     let ws = state.active();
-    let d = ws.panes.get(ws.focus)?;
-    let term = d.session.term();
+    let term = ws.panes.get(ws.focus)?.term()?.term();
     let mut g = term.lock().ok()?;
     Some(f(&mut g))
 }
@@ -3430,10 +3514,10 @@ fn open_url(url: &str) {
 /// there asked for them. That wrapping is what stops a multi-line paste being
 /// submitted line by line, which is why "Send to Agent" goes through here too.
 fn paste_into(ws: &mut Workspace, pane: pane_grid::Pane, text: &str) {
-    let Some(p) = ws.panes.get_mut(pane) else { return };
+    let Some(p) = ws.panes.get_mut(pane).and_then(|d| d.term_mut()) else { return };
     // Pasting, like typing, returns the view to the live bottom (the paste lands
     // at the prompt) and clears the selection.
-    let bracketed = if let Ok(mut t) = p.session.term().lock() {
+    let bracketed = if let Ok(mut t) = p.term().lock() {
         t.scroll_to_bottom();
         t.clear_selection();
         t.bracketed_paste()
@@ -3441,11 +3525,11 @@ fn paste_into(ws: &mut Workspace, pane: pane_grid::Pane, text: &str) {
         false
     };
     if bracketed {
-        p.session.write(b"\x1b[200~");
-        p.session.write(text.as_bytes());
-        p.session.write(b"\x1b[201~");
+        p.write(b"\x1b[200~");
+        p.write(text.as_bytes());
+        p.write(b"\x1b[201~");
     } else {
-        p.session.write(text.as_bytes());
+        p.write(text.as_bytes());
     }
 }
 
@@ -3606,6 +3690,9 @@ fn modal_overlay(state: &State) -> Option<Element<'_, Message>> {
     }
     if let Some(m) = &state.term_menu {
         return Some(term_menu_view(state, m.x, m.y));
+    }
+    if let Some(p) = &state.log_popup {
+        return Some(activity_log::popup_view(state, p));
     }
     if let Some((x, y)) = state.editor_menu {
         return Some(files_pane::editor_menu_view(state, x, y));
@@ -4639,7 +4726,7 @@ fn kbd_combo(keys: &str) -> Element<'static, Message> {
 /// The keyboard-shortcuts cheat sheet — a centred card listing every binding
 /// (Ctrl on all platforms, like the web).
 fn shortcuts_dialog_view() -> Element<'static, Message> {
-    const ROWS: [(&str, &str); 18] = [
+    const ROWS: [(&str, &str); 19] = [
         ("New workspace", "Ctrl + Shift + T"),
         ("Next workspace", "Ctrl + Tab"),
         ("Previous workspace", "Ctrl + Shift + Tab"),
@@ -4657,6 +4744,7 @@ fn shortcuts_dialog_view() -> Element<'static, Message> {
         ("Wake a machine (Wake on LAN)", "Ctrl + Shift + M"),
         ("Show a test notification", "Ctrl + Shift + P"),
         ("Toggle the file explorer", "Ctrl + Shift + F"),
+        ("Open the agent's activity log on the right", "Ctrl + Shift + G"),
         ("Bring all windows to the main display", "Ctrl + Shift + H"),
     ];
     let mut list = column![].spacing(0);
@@ -5961,6 +6049,149 @@ fn menu_item(
     b.into()
 }
 
+/// A menu row that acts in one of four directions: its label, then an arrow button each
+/// for left, up, down and right. `msgs` is in that order; None greys an arrow out.
+fn menu_direction_row(icon: &'static str, label: &str, msgs: [Option<Message>; 4]) -> Element<'static, Message> {
+    let arrows = [mdi_path::ARROW_LEFT, mdi_path::ARROW_UP, mdi_path::ARROW_DOWN, mdi_path::ARROW_RIGHT];
+    let mut r = row![cmdi(icon, 14.0, TXT_SECONDARY), text(label.to_string()).size(12).color(TXT_SECONDARY), horizontal_space()]
+        .spacing(8)
+        .align_y(iced::Center);
+    let mut buttons = row![].spacing(2);
+    for (arrow, msg) in arrows.into_iter().zip(msgs) {
+        let enabled = msg.is_some();
+        let color = if enabled { TXT_SECONDARY } else { iced::Color::from_rgb8(0x4a, 0x4a, 0x4a) };
+        let mut b = button(cmdi(arrow, 13.0, color)).padding(4).style(move |_t: &iced::Theme, s| button::Style {
+            background: (enabled && matches!(s, button::Status::Hovered)).then_some(iced::Background::Color(AZURE)),
+            border: iced::Border { radius: 3.0.into(), ..Default::default() },
+            ..Default::default()
+        });
+        if let Some(m) = msg {
+            b = b.on_press(m);
+        }
+        buttons = buttons.push(b);
+    }
+    r = r.push(buttons);
+    container(r).padding(iced::Padding { top: 2.0, right: 8.0, bottom: 2.0, left: 12.0 }).width(Length::Fill).into()
+}
+
+/// The four directions in the order `menu_direction_row` lays them out.
+const DIRECTIONS: [pane_grid::Direction; 4] =
+    [pane_grid::Direction::Left, pane_grid::Direction::Up, pane_grid::Direction::Down, pane_grid::Direction::Right];
+
+/// Swap `pane` with its neighbour on that side. False where it is outermost already.
+/// Two panes of one split keep their sizes: the split's ratio turns with them.
+fn move_pane<T>(panes: &mut pane_grid::State<T>, pane: pane_grid::Pane, direction: pane_grid::Direction) -> bool {
+    let Some(other) = panes.adjacent(pane, direction) else { return false };
+    let shared = shared_split(panes.layout(), pane, other);
+    panes.swap(pane, other);
+    if let Some((split, ratio)) = shared {
+        panes.resize(split, 1.0 - ratio);
+    }
+    true
+}
+
+/// The split whose two halves are exactly `a` and `b`, and its ratio.
+fn shared_split(node: &pane_grid::Node, a: pane_grid::Pane, b: pane_grid::Pane) -> Option<(pane_grid::Split, f32)> {
+    let pane_grid::Node::Split { id, ratio, a: first, b: second, .. } = node else { return None };
+    let is = |n: &pane_grid::Node, p: pane_grid::Pane| matches!(n, pane_grid::Node::Pane(x) if *x == p);
+    if (is(first, a) && is(second, b)) || (is(first, b) && is(second, a)) {
+        return Some((*id, *ratio));
+    }
+    shared_split(first, a, b).or_else(|| shared_split(second, a, b))
+}
+
+/// Take `pane` out of its place and put it on `edge` of `target`, which gives up half its
+/// room. The pane's own data moves with it (a terminal keeps its session); its id does
+/// not survive, so the new one is returned.
+fn join_pane<T>(panes: &mut pane_grid::State<T>, pane: pane_grid::Pane, target: pane_grid::Pane, edge: pane_grid::Edge) -> Option<pane_grid::Pane> {
+    use pane_grid::Edge;
+    if pane == target || panes.get(target).is_none() {
+        return None;
+    }
+    let (value, _) = panes.close(pane)?;
+    let axis = match edge {
+        Edge::Top | Edge::Bottom => pane_grid::Axis::Horizontal,
+        Edge::Left | Edge::Right => pane_grid::Axis::Vertical,
+    };
+    let (new, _) = panes.split(axis, target, value).expect("the target is still in the grid");
+    if matches!(edge, Edge::Top | Edge::Left) {
+        panes.swap(target, new);
+    }
+    Some(new)
+}
+
+/// The width of the pane context menus, which the Move Pane rows need.
+const MENU_W: f32 = 290.0;
+
+/// How many sides of `pane` have a neighbour.
+fn neighbours(ws: &Workspace, pane: pane_grid::Pane) -> usize {
+    DIRECTIONS.iter().filter(|&&d| ws.panes.adjacent(pane, d).is_some()).count()
+}
+
+/// Move Pane: a row per neighbour of `pane`, by its side and name, to swap with it or to
+/// join it, above or below one beside, left or right of one above or below. A pane with
+/// no neighbour gets the heading greyed out.
+fn move_pane_rows(ws: &Workspace, pane: pane_grid::Pane) -> Element<'static, Message> {
+    use pane_grid::{Direction, Edge};
+    let arrow = |d: Direction| match d {
+        Direction::Left => mdi_path::ARROW_LEFT,
+        Direction::Up => mdi_path::ARROW_UP,
+        Direction::Down => mdi_path::ARROW_DOWN,
+        Direction::Right => mdi_path::ARROW_RIGHT,
+    };
+    let choice = |label: &'static str, msg: Message| {
+        button(text(label).size(11))
+            .on_press(msg)
+            .padding([2, 7])
+            .style(|_t: &iced::Theme, s| {
+                let hovered = matches!(s, button::Status::Hovered);
+                button::Style {
+                    background: Some(iced::Background::Color(if hovered { AZURE } else { white_a(0.06) })),
+                    text_color: if hovered { iced::Color::WHITE } else { TXT_SECONDARY },
+                    border: iced::Border { radius: 3.0.into(), ..Default::default() },
+                    ..Default::default()
+                }
+            })
+    };
+    let mut rows = column![].spacing(2);
+    for d in DIRECTIONS {
+        let Some(other) = ws.panes.adjacent(pane, d) else { continue };
+        let name = ws.panes.get(other).map_or_else(String::new, |o| o.name.clone());
+        let (first, second) = match d {
+            Direction::Left | Direction::Right => (("Above", Edge::Top), ("Below", Edge::Bottom)),
+            Direction::Up | Direction::Down => (("Left", Edge::Left), ("Right", Edge::Right)),
+        };
+        rows = rows.push(
+            container(
+                row![
+                    cmdi(arrow(d), 13.0, TXT_MUTED),
+                    container(text(truncate_name(&name, 16)).size(12).color(TXT_SECONDARY)).width(Length::Fill).clip(true),
+                    choice("Swap", Message::MovePane(pane, d)),
+                    choice(first.0, Message::JoinPane(pane, d, first.1)),
+                    choice(second.0, Message::JoinPane(pane, d, second.1)),
+                ]
+                .spacing(6)
+                .align_y(iced::Center),
+            )
+            .padding(iced::Padding { top: 1.0, right: 8.0, bottom: 1.0, left: 34.0 }),
+        );
+    }
+    if neighbours(ws, pane) == 0 {
+        return menu_item(mdi_path::ARROW_ALL, "Move Pane".into(), None, false);
+    }
+    column![
+        container(
+            row![cmdi(mdi_path::ARROW_ALL, 14.0, TXT_SECONDARY), text("Move Pane").size(12).color(TXT_SECONDARY)]
+                .spacing(8)
+                .align_y(iced::Center)
+        )
+        .padding([4, 12]),
+        rows,
+    ]
+    .padding(iced::Padding { bottom: 4.0, ..Default::default() })
+    .into()
+}
+
 fn menu_divider() -> Element<'static, Message> {
     container(
         container(Space::new(Length::Fill, Length::Fixed(1.0))).width(Length::Fill).style(
@@ -6010,15 +6241,24 @@ fn context_menu_card(
 /// copy/paste, close. Actions target the focused pane (set when the menu opened).
 fn term_menu_view(state: &State, x0: f32, y0: f32) -> Element<'static, Message> {
     let ws = state.active();
-    let has_sel = ws
-        .panes
-        .get(ws.focus)
-        .and_then(|d| d.session.term().lock().ok().map(|t| t.has_selection()))
-        .unwrap_or(false);
+    let Some(term) = ws.panes.get(ws.focus).and_then(|d| d.term()) else {
+        // A log pane has nothing of a terminal's to offer: its name, its place, closing.
+        let mut items = column![].spacing(0).padding([4, 0]);
+        items = items.push(menu_item(mdi_path::PENCIL, "Rename".into(), Some(Message::TermRenameStart), false));
+        items = items.push(menu_divider());
+        items = items.push(menu_item(mdi_path::ARROW_RIGHT, "Split Pane Vertically".into(), Some(Message::SplitRight), false));
+        items = items.push(menu_item(mdi_path::ARROW_DOWN, "Split Pane Horizontally".into(), Some(Message::SplitDown), false));
+        items = items.push(move_pane_rows(ws, ws.focus));
+        items = items.push(menu_divider());
+        items = items.push(menu_item(mdi_path::CLOSE, "Close".into(), Some(Message::Close), true));
+        let est = 150.0 + 30.0 * neighbours(ws, ws.focus) as f32;
+        return context_menu_card(items, MENU_W, est, x0, y0, state.main_size, Message::TermMenuClose);
+    };
+    let has_sel = term.term().lock().ok().map(|t| t.has_selection()).unwrap_or(false);
     // Rename-to-repo lived on the footer's folder segment until the footer was
     // retired; the menu is its home now. Enabled only inside a repo, matching the
     // handler, which resolves the name from the pane's cwd and no-ops outside one.
-    let in_repo = ws.panes.get(ws.focus).map_or(false, |d| d.session.git().is_some());
+    let in_repo = term.git().is_some();
     let mut items = column![].spacing(0).padding([4, 0]);
     items = items.push(menu_item(mdi_path::PENCIL, "Rename".into(), Some(Message::TermRenameStart), false));
     items = items.push(menu_item(
@@ -6032,10 +6272,7 @@ fn term_menu_view(state: &State, x0: f32, y0: f32) -> Element<'static, Message> 
     // would want: the shell has exited, or the pane has a startup command to replay
     // (i.e. it is remote). On a healthy local pane it would silently kill a live shell
     // and its scrollback, so it stays disabled there.
-    let can_reconnect = ws
-        .panes
-        .get(ws.focus)
-        .map_or(false, |d| d.session.needs_reconnect() || d.session.startup_cmd().is_some());
+    let can_reconnect = term.needs_reconnect() || term.startup_cmd().is_some();
     items = items.push(menu_item(
         mdi_path::REFRESH,
         "Reconnect".into(),
@@ -6044,10 +6281,8 @@ fn term_menu_view(state: &State, x0: f32, y0: f32) -> Element<'static, Message> 
     ));
     // The far host reports its directory only once this snippet is in its shell rc;
     // "(active here)" is how the user sees that it took.
-    let focused = ws.panes.get(ws.focus);
-    let snippet_useful =
-        focused.map_or(false, |d| d.session.is_remote() || d.session.startup_cmd().is_some());
-    let snippet_active = focused.map_or(false, |d| d.session.remote_cwd_reported());
+    let snippet_useful = term.is_remote() || term.startup_cmd().is_some();
+    let snippet_active = term.remote_cwd_reported();
     items = items.push(menu_item(
         mdi_path::CONTENT_COPY,
         if snippet_active {
@@ -6062,13 +6297,26 @@ fn term_menu_view(state: &State, x0: f32, y0: f32) -> Element<'static, Message> 
     items = items.push(menu_divider());
     items = items.push(menu_item(mdi_path::ARROW_RIGHT, "Split Pane Vertically".into(), Some(Message::SplitRight), false));
     items = items.push(menu_item(mdi_path::ARROW_DOWN, "Split Pane Horizontally".into(), Some(Message::SplitDown), false));
+    items = items.push(move_pane_rows(ws, ws.focus));
+    let hid = ws.panes.get(ws.focus).map_or_else(String::new, |d| d.history_id.clone());
+    if !activity_log::logs_of(state, &hid).is_empty() {
+        items = items.push(menu_item(
+            activity_log::ICON,
+            "Show Activity Log".into(),
+            Some(Message::ActivityLog(activity_log::Msg::OpenFocused)),
+            false,
+        ));
+    } else if activity_log::offered(term) {
+        items = items.push(activity_log::place_row(ws.focus));
+    }
     items = items.push(menu_divider());
     items = items.push(menu_item(mdi_path::SELECT_ALL, "Select All".into(), Some(Message::SelectAll), false));
     items = items.push(menu_item(mdi_path::CONTENT_COPY, "Copy".into(), has_sel.then_some(Message::Copy(false)), false));
     items = items.push(menu_item(mdi_path::CONTENT_PASTE, "Paste".into(), Some(Message::Paste), false));
     items = items.push(menu_divider());
     items = items.push(menu_item(mdi_path::CLOSE, "Close".into(), Some(Message::Close), true));
-    context_menu_card(items, 224.0, 324.0, x0, y0, state.main_size, Message::TermMenuClose)
+    let est = 360.0 + 30.0 * neighbours(ws, ws.focus) as f32;
+    context_menu_card(items, MENU_W, est, x0, y0, state.main_size, Message::TermMenuClose)
 }
 
 /// The workspace-tab right-click context menu: rename or close the tab.
@@ -6629,6 +6877,27 @@ fn titlebar_row(state: &State, avail_w: f32) -> Element<'_, Message> {
     bar.into()
 }
 
+/// A pane's content as the grid holds it: a click anywhere focuses it. No focus border
+/// on the pane body — focus is shown by the header title colour (like the web). The pane
+/// paints its own #121212 background so empty terminal cells (the renderer skips them)
+/// sit on the right colour; the 2px grid gap shows the divider colour behind the grid.
+fn pane_body<'a>(
+    content: Element<'a, Message>,
+    pane: pane_grid::Pane,
+    round: iced::border::Radius,
+) -> container::Container<'a, Message> {
+    container(mouse_area(content).on_press(Message::Focus(pane)))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_t: &iced::Theme| container::Style {
+            // The configurable app background (Settings → Display); matches the
+            // terminal cells so empty (skipped) cells blend seamlessly.
+            background: Some(iced::Background::Color(app_bg())),
+            border: iced::Border { radius: round, ..Default::default() },
+            ..Default::default()
+        })
+}
+
 fn main_view(state: &State) -> Element<'_, Message> {
     // Unified titlebar: Arbiter logo + animated wordmark, then workspace tabs
     // (left) + actions (right). On macOS this IS the window titlebar (content
@@ -6661,26 +6930,6 @@ fn main_view(state: &State) -> Element<'_, Message> {
     let find_open = state.find_open;
     let find_query = state.find_query.as_str();
     let grid = pane_grid::PaneGrid::new(&state.active().panes, move |pane, data, _maximized| {
-        // 2px of left breathing room so glyphs don't touch the pane's left edge
-        // (the pane's own #121212 shows through the gap; the renderer derives its
-        // cols from the shrunken width). Transparent container → no colour seam.
-        let term = container(
-            shader_widget(TermProgram {
-                id: data.session.id(),
-                pane,
-                term: data.session.term(),
-                master: data.session.master(),
-                startup: data.session.startup_gate(),
-                font: font.clone(),
-                hold: data.session.wake_hold(),
-            })
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(iced::Padding { top: 0.0, right: 0.0, bottom: 0.0, left: 2.0 });
-
         let focused = pane == focus;
         // Which of the grid's outer corners this pane owns → round those. The header
         // covers the top corners; the bottom ones are the terminal area, which is
@@ -6700,12 +6949,48 @@ fn main_view(state: &State) -> Element<'_, Message> {
             bottom_right: pick(rbr),
             bottom_left: pick(rbl),
         };
+        let session = match &data.body {
+            PaneBody::Term(s) => s,
+            PaneBody::Log(l) => {
+                let width = pane_widths.get(&pane).copied().unwrap_or(800.0);
+                let header: Element<Message> = mouse_area(activity_log::header(state, data, l, pane, focused, width, header_round))
+                    .on_right_press(Message::HeaderMenuOpen(pane))
+                    .into();
+                let body = mouse_area(activity_log::body(state, l)).on_right_press(Message::HeaderMenuOpen(pane));
+                let content = column![header, hline(), body].width(Length::Fill).height(Length::Fill);
+                return pane_grid::Content::new(pane_body(content.into(), pane, pane_round));
+            }
+        };
+        // 2px of left breathing room so glyphs don't touch the pane's left edge
+        // (the pane's own #121212 shows through the gap; the renderer derives its
+        // cols from the shrunken width). Transparent container → no colour seam.
+        let term = container(
+            shader_widget(TermProgram {
+                id: session.id(),
+                pane,
+                term: session.term(),
+                master: session.master(),
+                startup: session.startup_gate(),
+                font: font.clone(),
+                hold: session.wake_hold(),
+            })
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(iced::Padding { top: 0.0, right: 0.0, bottom: 0.0, left: 2.0 });
+
         // Claude status indicator in the header while Claude runs in this pane.
-        let claude_running = data.session.agent_running();
-        let cstatus = data.session.agent_status();
+        let claude_running = session.agent_running();
+        let cstatus = session.agent_status();
         let lc = cstatus.lifecycle;
         let status = claude_running.then(|| pane_dot(true, lc, false));
         let shells = if claude_running { cstatus.shells } else { 0 };
+        // The pills of the logs that follow this terminal, or, for a Claude that has none,
+        // the button that opens one: only Claude's adapter reports tool calls so far.
+        let log_pills = activity_log::terminal_pills(state, &data.history_id);
+        let log_button = (log_pills.is_none() && activity_log::offered(session)).then(|| activity_log::open_button(pane));
         // Right-clicking the header opens the same context menu as the terminal body
         // (anchored at the cursor); left-clicks still fall through to focus / the
         // header's own buttons (mouse_area only captures the right-press).
@@ -6713,10 +6998,12 @@ fn main_view(state: &State) -> Element<'_, Message> {
             &data.name, focused, data.shell, has_git_bash, pane, status, shells,
             // Held connections (dialog up) are idle and not yet remote, which would read
             // as "dropped" on every restored pane behind the scrim.
-            data.session.show_reconnect() && state.connect_prompt.is_none(),
-            state.attach_inflight.get(&data.session.id()).map(|a| a.host.as_str()),
+            session.show_reconnect() && state.connect_prompt.is_none(),
+            state.attach_inflight.get(&session.id()).map(|a| a.host.as_str()),
             pane_banner::hidden(state, data),
             web_share_ui::header_button(state, &data.history_id, pane),
+            log_pills,
+            log_button,
             header_round,
         ))
         .on_right_press(Message::HeaderMenuOpen(pane))
@@ -6733,7 +7020,7 @@ fn main_view(state: &State) -> Element<'_, Message> {
         let working = claude_running && lc == Lifecycle::Working;
         let pane_w = pane_widths.get(&pane).copied().unwrap_or(800.0);
         let (scroll_off, scroll_hist, scroll_screen, scroll_alpha) = {
-            let st = data.session.term();
+            let st = session.term();
             let g = st.lock().unwrap();
             let (o, h, s) = g.scroll_state();
             let alpha = match g.scroll_age_ms() {
@@ -6759,7 +7046,7 @@ fn main_view(state: &State) -> Element<'_, Message> {
                     .then(|| scroll_indicator(scroll_off, scroll_hist, scroll_screen, scroll_alpha)),
             )
             .push_maybe((focused && find_open).then(|| {
-                let status = data.session.term().lock().ok().and_then(|t| t.search_status());
+                let status = session.term().lock().ok().and_then(|t| t.search_status());
                 find_bar(find_query, status)
             }))
             .into();
@@ -6767,22 +7054,7 @@ fn main_view(state: &State) -> Element<'_, Message> {
         let content = column![header, hline(), banner, term_area]
             .width(Length::Fill)
             .height(Length::Fill);
-        // No focus border on the pane body — focus is shown by the header title
-        // colour (like the web). The pane paints its own #121212 background so
-        // empty terminal cells (the renderer skips them) sit on the right colour;
-        // the 2px grid gap shows the divider colour behind the grid.
-        let body = mouse_area(content).on_press(Message::Focus(pane));
-        let wrapped = container(body)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_t: &iced::Theme| container::Style {
-                // The configurable app background (Settings → Display); matches the
-                // terminal cells so empty (skipped) cells blend seamlessly.
-                background: Some(iced::Background::Color(app_bg())),
-                border: iced::Border { radius: pane_round, ..Default::default() },
-                ..Default::default()
-            });
-        pane_grid::Content::new(wrapped)
+        pane_grid::Content::new(pane_body(content.into(), pane, pane_round))
     })
     .width(Length::Fill)
     .height(Length::Fill)
@@ -6944,11 +7216,11 @@ fn notify_agent_transitions(state: &mut State) -> Task<Message> {
     // Agents whose turn just ended, for the banner's flag (`turn_done`).
     let mut done: Vec<String> = Vec::new();
     for ws in &state.workspaces {
-        for (_, d) in ws.panes.iter() {
-            let id = d.session.id();
-            let status = d.session.agent_status();
-            let lifecycle = if d.session.agent_running() { status.lifecycle } else { Lifecycle::Closed };
-            let finished = d.session.finish_seq();
+        for (d, s) in ws.panes.iter().filter_map(|(_, d)| Some((d, d.term()?))) {
+            let id = s.id();
+            let status = s.agent_status();
+            let lifecycle = if s.agent_running() { status.lifecycle } else { Lifecycle::Closed };
+            let finished = s.finish_seq();
             let prev = state.agent_seen.get(&id).copied().filter(|p| p.epoch == status.epoch);
             let mut next = prev.unwrap_or(AgentSeen {
                 lifecycle: Lifecycle::Closed,
@@ -7287,7 +7559,8 @@ fn overview_view(state: &State) -> Element<'_, Message> {
         let panes: Vec<_> = ws
             .panes
             .iter()
-            .filter(|(_, data)| !only_claude || data.session.agent_running())
+            // Terminals only: a map pane is about one of them.
+            .filter(|(_, data)| data.term().is_some_and(|s| !only_claude || s.agent_running()))
             .collect();
         if panes.is_empty() {
             continue;
@@ -7307,10 +7580,11 @@ fn overview_view(state: &State) -> Element<'_, Message> {
         col = col.push(header);
 
         for (pane, data) in panes {
-            let running = data.session.agent_running();
-            let status = data.session.agent_status();
+            let Some(session) = data.term() else { continue };
+            let running = session.agent_running();
+            let status = session.agent_status();
             let lc = status.lifecycle;
-            let busy = data.session.shell_busy();
+            let busy = session.shell_busy();
             let dot = pane_dot(running, lc, busy);
             let attention = matches!(dot, Dot::Attention);
             let shells = if running { status.shells } else { 0 };
@@ -7322,7 +7596,7 @@ fn overview_view(state: &State) -> Element<'_, Message> {
             // container below pins the right cluster regardless; this just lands the "…".
             // `overview_git` draws nothing for a remote pane, so reserve nothing for it
             // either, or the title would be truncated to make room for a blank column.
-            let git = data.session.git().filter(|_| !data.session.is_remote());
+            let git = session.git().filter(|_| !session.is_remote());
             let git_px = git.as_ref().map_or(0.0, |g| {
                 let seg = |n: u32| if n > 0 { (1 + n.to_string().len()) as f32 * 6.5 + 6.0 } else { 0.0 };
                 seg(g.staged) + seg(g.unstaged) + seg(g.untracked)
@@ -7336,7 +7610,7 @@ fn overview_view(state: &State) -> Element<'_, Message> {
             // Left: the agent's icon (when one runs) + terminal name. Raised 1px so the
             // icon sits level with the title (centred read a touch low).
             let mut left = row![].spacing(6).align_y(iced::Center);
-            if let Some(agent) = data.session.agent() {
+            if let Some(agent) = session.agent() {
                 left = left.push(nudge_up_1px(agent_icon(agent, 13.0)));
             }
             left = left.push(
@@ -7354,7 +7628,7 @@ fn overview_view(state: &State) -> Element<'_, Message> {
             // line, so the row can never grow to two lines regardless.
             let mut r = row![
                 container(left).width(Length::Fill).height(Length::Fixed(16.0)).clip(true),
-                overview_git(&data.session),
+                overview_git(session),
             ]
             .spacing(8)
             .align_y(iced::Center);
@@ -7673,6 +7947,7 @@ mod mdi_path {
     pub const ROBOT: &str = "M12,2A2,2 0 0,1 14,4C14,4.74 13.6,5.39 13,5.73V7H14A7,7 0 0,1 21,14H22A1,1 0 0,1 23,15V18A1,1 0 0,1 22,19H21V20A2,2 0 0,1 19,22H5A2,2 0 0,1 3,20V19H2A1,1 0 0,1 1,18V15A1,1 0 0,1 2,14H3A7,7 0 0,1 10,7H11V5.73C10.4,5.39 10,4.74 10,4A2,2 0 0,1 12,2M7.5,13A2.5,2.5 0 0,0 5,15.5A2.5,2.5 0 0,0 7.5,18A2.5,2.5 0 0,0 10,15.5A2.5,2.5 0 0,0 7.5,13M16.5,13A2.5,2.5 0 0,0 14,15.5A2.5,2.5 0 0,0 16.5,18A2.5,2.5 0 0,0 19,15.5A2.5,2.5 0 0,0 16.5,13Z";
     pub const COG: &str = "M12,8A4,4 0 0,1 16,12A4,4 0 0,1 12,16A4,4 0 0,1 8,12A4,4 0 0,1 12,8M12,10A2,2 0 0,0 10,12A2,2 0 0,0 12,14A2,2 0 0,0 14,12A2,2 0 0,0 12,10M10,22C9.75,22 9.54,21.82 9.5,21.58L9.13,18.93C8.5,18.68 7.96,18.34 7.44,17.94L4.95,18.95C4.73,19.03 4.46,18.95 4.34,18.73L2.34,15.27C2.21,15.05 2.27,14.78 2.46,14.63L4.57,12.97L4.5,12L4.57,11L2.46,9.37C2.27,9.22 2.21,8.95 2.34,8.73L4.34,5.27C4.46,5.05 4.73,4.96 4.95,5.05L7.44,6.05C7.96,5.66 8.5,5.32 9.13,5.07L9.5,2.42C9.54,2.18 9.75,2 10,2H14C14.25,2 14.46,2.18 14.5,2.42L14.87,5.07C15.5,5.32 16.04,5.66 16.56,6.05L19.05,5.05C19.27,4.96 19.54,5.05 19.66,5.27L21.66,8.73C21.79,8.95 21.73,9.22 21.54,9.37L19.43,11L19.5,12L19.43,13L21.54,14.63C21.73,14.78 21.79,15.05 21.66,15.27L19.66,18.73C19.54,18.95 19.27,19.04 19.05,18.95L16.56,17.95C16.04,18.34 15.5,18.68 14.87,18.93L14.5,21.58C14.46,21.82 14.25,22 14,22H10M11.25,4L10.88,6.61C9.68,6.86 8.62,7.5 7.85,8.39L5.44,7.35L4.69,8.65L6.8,10.2C6.4,11.37 6.4,12.64 6.8,13.8L4.68,15.36L5.43,16.66L7.86,15.62C8.63,16.5 9.68,17.14 10.87,17.38L11.24,20H12.76L13.13,17.39C14.32,17.14 15.37,16.5 16.14,15.62L18.57,16.66L19.32,15.36L17.2,13.81C17.6,12.64 17.6,11.37 17.2,10.2L19.31,8.65L18.56,7.35L16.15,8.39C15.38,7.5 14.32,6.86 13.12,6.62L12.75,4H11.25Z";
     pub const ARROW_RIGHT: &str = "M4,11V13H16L10.5,18.5L11.92,19.92L19.84,12L11.92,4.08L10.5,5.5L16,11H4Z";
+    pub const ARROW_LEFT: &str = "M20,11V13H8L13.5,18.5L12.08,19.92L4.16,12L12.08,4.08L13.5,5.5L8,11H20Z";
     // Terminal context menu: copy / paste / select-all / clear-buffer.
     pub const CONTENT_COPY: &str = "M19,21H8V7H19M19,5H8A2,2 0 0,0 6,7V21A2,2 0 0,0 8,23H19A2,2 0 0,0 21,21V7A2,2 0 0,0 19,5M16,1H4A2,2 0 0,0 2,3V17H4V3H16V1Z";
     pub const CONTENT_PASTE: &str = "M19,20H5V4H7V7H17V4H19M12,2A1,1 0 0,1 13,3A1,1 0 0,1 12,4A1,1 0 0,1 11,3A1,1 0 0,1 12,2M19,2H14.82C14.4,0.84 13.3,0 12,0C10.7,0 9.6,0.84 9.18,2H5A2,2 0 0,0 3,4V20A2,2 0 0,0 5,22H19A2,2 0 0,0 21,20V4A2,2 0 0,0 19,2Z";
@@ -8502,9 +8777,9 @@ fn header_dot(dot: Dot) -> Element<'static, Message> {
 fn workspace_dot(ws: &Workspace) -> Option<Dot> {
     let mut working = false;
     let mut running = false;
-    for (_, d) in ws.panes.iter() {
-        let busy = d.session.shell_busy();
-        match pane_dot(d.session.agent_running(), d.session.agent_status().lifecycle, busy) {
+    for s in ws.panes.iter().filter_map(|(_, d)| d.term()) {
+        let busy = s.shell_busy();
+        match pane_dot(s.agent_running(), s.agent_status().lifecycle, busy) {
             Dot::Attention => return Some(Dot::Attention), // top priority — return at once
             Dot::Working => working = true,
             Dot::Running => running = true,
@@ -8542,7 +8817,7 @@ fn tab_dot_color(dot: Dot) -> iced::Color {
 /// ring around the tab's dot. A layer apart from `workspace_dot`, so it hides nothing:
 /// the dot keeps saying the most urgent thing.
 fn workspace_has_shells(ws: &Workspace) -> bool {
-    ws.panes.iter().any(|(_, d)| d.session.agent_running() && d.session.agent_status().shells > 0)
+    ws.panes.iter().filter_map(|(_, d)| d.term()).any(|s| s.agent_running() && s.agent_status().shells > 0)
 }
 
 /// The tab's status mark with the background-shell ring: the dot inside the ring, or the
@@ -8621,6 +8896,8 @@ fn pane_header(
     copying_to: Option<&str>,
     banner_hidden: Option<&'static str>,
     web_share: Option<Element<'static, Message>>,
+    log_pills: Option<Element<'static, Message>>,
+    log_button: Option<Element<'static, Message>>,
     round: iced::border::Radius,
 ) -> Element<'static, Message> {
     let color = if focused {
@@ -8672,6 +8949,9 @@ fn pane_header(
                 }),
         );
     }
+    if let Some(button) = log_button {
+        right = right.push(button);
+    }
     if let Some(button) = web_share {
         right = right.push(button);
     }
@@ -8689,6 +8969,10 @@ fn pane_header(
         let c = iced::Color { a: pulse_alpha(1200), ..AZURE };
         left = left.push(cmdi(mdi_path::UPLOAD, 13.0, c));
         left = left.push(text(format!("Copying to {host}\u{2026}")).size(11).color(c));
+    }
+    // The logs that follow this terminal, in their link colours.
+    if let Some(pills) = log_pills {
+        left = left.push(pills);
     }
     let sides = container(row![left, horizontal_space(), right].align_y(iced::Center))
         .center_y(Length::Fill)
@@ -9066,12 +9350,13 @@ fn attach_paths(state: &mut State, paths: Vec<String>) -> Task<Message> {
         return Task::none();
     }
     let ws = state.active_mut();
-    let Some(p) = ws.panes.get_mut(ws.focus) else { return Task::none() };
-    if !p.session.is_remote() {
+    // A map pane takes no files.
+    let Some(p) = ws.panes.get_mut(ws.focus).filter(|d| d.term().is_some()) else { return Task::none() };
+    if !p.term().is_some_and(|s| s.is_remote()) {
         write_attach_paths(p, &paths);
         return Task::none();
     }
-    let session = p.session.id();
+    let Some(session) = p.term().map(|s| s.id()) else { return Task::none() };
     start_remote_attach(state, session, paths)
 }
 
@@ -9079,14 +9364,15 @@ fn attach_paths(state: &mut State, paths: Vec<String>) -> Task<Message> {
 /// matching the web's `writePathsToPane`), so Claude/the shell receives each verbatim
 /// even with spaces.
 fn write_attach_paths(p: &mut PaneData, paths: &[String]) {
+    let Some(s) = p.term_mut() else { return };
     let payload: String = paths.iter().map(|p| format!("\x1b[200~{p}\x1b[201~")).collect();
     // Like typing/paste, return the view to the live bottom (the paths land at the
     // prompt) and clear the selection.
-    if let Ok(mut t) = p.session.term().lock() {
+    if let Ok(mut t) = s.term().lock() {
         t.scroll_to_bottom();
         t.clear_selection();
     }
-    p.session.write(payload.as_bytes());
+    s.write(payload.as_bytes());
 }
 
 /// The pane running session `id`, in whichever workspace: a copy takes a moment, and
@@ -9095,7 +9381,7 @@ fn pane_by_session(state: &mut State, id: u64) -> Option<&mut PaneData> {
     state
         .workspaces
         .iter_mut()
-        .find_map(|w| w.panes.iter_mut().map(|(_, d)| d).find(|d| d.session.id() == id))
+        .find_map(|w| w.panes.iter_mut().map(|(_, d)| d).find(|d| d.term().is_some_and(|s| s.id() == id)))
 }
 
 /// Copy `paths` to the host of the pane running `session`, off the UI thread, with the
@@ -9105,7 +9391,7 @@ fn pane_by_session(state: &mut State, id: u64) -> Option<&mut PaneData> {
 fn start_remote_attach(state: &mut State, session: u64, paths: Vec<String>) -> Task<Message> {
     use arbiter_native::attach::{self, Failure};
     let Some(d) = pane_by_session(state, session) else { return Task::none() };
-    let cmd = d.session.startup_cmd();
+    let cmd = d.term().and_then(|s| s.startup_cmd());
     let Some(inv) = cmd.as_deref().and_then(arbiter_native::remote::sftp_invocation) else {
         state.notice = Some(Notice {
             title: "Cannot copy files to this host".into(),
@@ -9151,7 +9437,7 @@ fn remote_attach_done(
     use arbiter_native::attach::{day_number, Failure};
     state.attach_inflight.remove(&session);
     let Some((cmd, remote)) =
-        pane_by_session(state, session).and_then(|d| Some((d.session.startup_cmd()?, d.session.is_remote())))
+        pane_by_session(state, session).and_then(|d| d.term()).and_then(|s| Some((s.startup_cmd()?, s.is_remote())))
     else {
         return Task::none();
     };
@@ -9290,18 +9576,15 @@ fn needs_fast_tick(state: &State) -> bool {
         return true;
     }
     state.workspaces.iter().any(|ws| {
-        ws.panes.iter().any(|(_, d)| {
+        ws.panes.iter().filter_map(|(_, d)| d.term()).any(|s| {
             // Only *Working* animates (the ✻ bloom / avatar bob). Attention is a
             // static dot, so a pane waiting at a prompt does not force the fast tick.
-            if d.session.agent_running()
-                && matches!(d.session.agent_status().lifecycle, Lifecycle::Working)
-            {
+            if s.agent_running() && matches!(s.agent_status().lifecycle, Lifecycle::Working) {
                 return true;
             }
             // Scroll indicator fading (try_lock: skip if the reader holds it — output
             // is happening, which the wake already redraws).
-            d.session
-                .term()
+            s.term()
                 .try_lock()
                 .ok()
                 .and_then(|t| t.scroll_age_ms())
@@ -9580,6 +9863,9 @@ fn handle_key(event: iced::Event) -> Option<Message> {
                     Some('p') => return Some(Message::TestNotification),
                     // F for folder. Plain Ctrl+F stays the terminal find bar.
                     Some('f') => return Some(Message::Files(files_pane::Msg::Toggle)),
+                    // The focused agent's activity log. Ctrl+Shift+G reaches a program as
+                    // plain Ctrl+G in the legacy encoding, so nothing is lost.
+                    Some('g') => return Some(Message::ActivityLog(activity_log::Msg::OpenFocused)),
                     _ => {} // c/v fall through to copy/paste below
                 }
             }
@@ -10459,6 +10745,8 @@ fn main() -> iced::Result {
         .font(ARBITER_WORDMARK_FONT)
         .font(ARBITER_SYMBOLS_FONT)
         .font(EDITOR_MONO_FONT)
+        // The icons-only Nerd Font the terminal falls back to, for the activity log's icons.
+        .font(arbiter_native::font::SYMBOLS)
         .default_font(ui_font())
         .run_with(move || {
             // daemon starts with no windows — open the main one here.
@@ -10637,6 +10925,7 @@ fn main() -> iced::Result {
                 usage_login_prompt: false,
                 modifiers: iced::keyboard::Modifiers::default(),
                 term_menu: None,
+                log_popup: None,
                 ws_tab_menu: None,
                 rename_terminal: None,
                 connect_prompt: None,
@@ -10701,6 +10990,110 @@ mod tests {
         assert_eq!(TabDrag { from: 1, over: DropOn::Tab(1) }.gap(), None, "nothing to mark for a click");
         assert_eq!(TabDrag { from: 1, over: DropOn::Arrow }.gap(), None, "the arrow is lit instead");
         assert_eq!(TabDrag { from: 1, over: DropOn::Tab(4) }.gap(), Some((5, 4)));
+    }
+
+    // Where each pane of a grid is drawn, by its label.
+    fn regions(grid: &super::pane_grid::State<&'static str>) -> std::collections::HashMap<&'static str, iced::Rectangle> {
+        let size = iced::Size::new(1000.0, 1000.0);
+        grid.layout().pane_regions(0.0, size).into_iter().map(|(p, r)| (*grid.get(p).unwrap(), r)).collect()
+    }
+
+    // A log opens on the side asked for, and the terminal keeps most of the room.
+    #[test]
+    fn a_log_is_placed_on_the_side_asked_for() {
+        use super::{activity_log::place, pane_grid};
+        use pane_grid::Direction::*;
+        for side in [Left, Right, Up, Down] {
+            let (mut grid, term) = pane_grid::State::new("term");
+            place(&mut grid, term, side, "log").expect("placed");
+            let r = regions(&grid);
+            let (t, l) = (r["term"], r["log"]);
+            let beside = match side {
+                Left => l.x + l.width <= t.x && l.y == t.y,
+                Right => t.x + t.width <= l.x && l.y == t.y,
+                Up => l.y + l.height <= t.y && l.x == t.x,
+                Down => t.y + t.height <= l.y && l.x == t.x,
+            };
+            assert!(beside, "{side:?}: term {t:?}, log {l:?}");
+            assert!(t.width * t.height > l.width * l.height, "{side:?}: the terminal keeps most of the room");
+        }
+    }
+
+    // A move swaps a pane with its neighbour on that side, and does nothing at the edge.
+    #[test]
+    fn a_pane_moves_past_its_neighbour_and_not_off_the_edge() {
+        use super::{move_pane, pane_grid};
+        use pane_grid::Direction::*;
+        // a | (b over c)
+        let (mut grid, a) = pane_grid::State::new("a");
+        let (b, _) = grid.split(pane_grid::Axis::Vertical, a, "b").unwrap();
+        let (c, _) = grid.split(pane_grid::Axis::Horizontal, b, "c").unwrap();
+        assert!(!move_pane(&mut grid, c, Down), "c is the lowest already");
+        assert!(!move_pane(&mut grid, c, Right), "and the rightmost");
+        assert!(move_pane(&mut grid, c, Up));
+        let r = regions(&grid);
+        assert!(r["c"].y < r["b"].y && r["c"].x == r["b"].x, "c went above b: {r:?}");
+        assert!(move_pane(&mut grid, c, Left));
+        let r = regions(&grid);
+        assert!(r["c"].x < r["a"].x, "c went left of a: {r:?}");
+    }
+
+    // Joining puts a pane in a column or a row with its neighbour, the pane's own data
+    // moving with it: `a | b`, b joined below a, is a over b, both full width.
+    #[test]
+    fn a_pane_joins_its_neighbour_in_a_column_or_a_row() {
+        use super::{join_pane, pane_grid};
+        use pane_grid::Edge;
+        let (mut grid, a) = pane_grid::State::new("a");
+        let (b, _) = grid.split(pane_grid::Axis::Vertical, a, "b").unwrap();
+        let b = join_pane(&mut grid, b, a, Edge::Bottom).expect("joined");
+        assert_eq!(grid.get(b), Some(&"b"), "the new id holds the pane's own data");
+        let r = regions(&grid);
+        assert!(r["a"].y < r["b"].y && r["a"].x == r["b"].x && r["a"].width == r["b"].width, "a over b: {r:?}");
+        assert_eq!(r["b"].width, 1000.0, "the column is the whole width");
+        // And back into a row, left of a.
+        let b = join_pane(&mut grid, b, a, Edge::Left).expect("joined");
+        let r = regions(&grid);
+        assert!(r["b"].x < r["a"].x && r["b"].y == r["a"].y, "b | a: {r:?}");
+        assert!(join_pane(&mut grid, b, b, Edge::Top).is_none(), "a pane does not join itself");
+        assert_eq!(grid.len(), 2);
+    }
+
+    // Two panes of one split change places and each keeps its size.
+    #[test]
+    fn panes_that_share_a_split_keep_their_sizes_when_moved() {
+        use super::{move_pane, pane_grid};
+        let (mut grid, term) = pane_grid::State::new("term");
+        let (_, split) = grid.split(pane_grid::Axis::Horizontal, term, "log").unwrap();
+        grid.resize(split, 0.7);
+        assert!(move_pane(&mut grid, term, pane_grid::Direction::Down));
+        let r = regions(&grid);
+        assert!(r["log"].y < r["term"].y, "the terminal went below: {r:?}");
+        assert!((r["term"].height - 700.0).abs() < 1.0, "and kept its 70%: {r:?}");
+    }
+
+    // An activity log leaf comes back as a log pane (no shell is started for it) and is
+    // saved again as the same log: what it follows, its colour, its name.
+    #[test]
+    fn a_log_pane_restores_as_a_log_and_saves_back_unchanged() {
+        use super::{node_to_saved, pane_grid, persist, saved_to_config};
+        let json = r#"{"Leaf":{"name":"Log of 2","shell":"PowerShell","cwd":null,"history_id":"hid-l",
+                       "activity_log":{"follows":"hid-t","color":2}}}"#;
+        let saved: persist::SavedNode = serde_json::from_str(json).unwrap();
+        let grid = pane_grid::State::with_configuration(saved_to_config(saved, None, true));
+        let (_, data) = grid.iter().next().expect("one pane");
+        assert!(data.term().is_none(), "a log pane runs no shell");
+        let log = data.log().expect("a log pane");
+        assert_eq!((log.follows.as_deref(), log.color), (Some("hid-t"), 2));
+        let persist::SavedNode::Leaf { name, history_id, activity_log, agent, cwd, .. } =
+            node_to_saved(&grid, grid.layout())
+        else {
+            panic!("a leaf");
+        };
+        assert_eq!(name, "Log of 2");
+        assert_eq!(history_id.as_deref(), Some("hid-l"));
+        assert_eq!(activity_log, Some(persist::SavedLog { follows: Some("hid-t".into()), color: 2 }));
+        assert_eq!((agent, cwd), (None, None));
     }
 
     #[test]
