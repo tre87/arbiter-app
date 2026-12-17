@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "arbiter-native"
-version = "1.9.2"
+version = "1.10.0"
 dependencies = [
  "ab_glyph",
  "alacritty_terminal",

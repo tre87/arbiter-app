@@ -7,6 +7,8 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-17
+
 ### Added
 - **The activity log shows each call on its turn's timeline.** A thin bar beside every
   line marks when the call ran within its turn and for how long, in the colour of its
