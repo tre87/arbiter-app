@@ -534,11 +534,14 @@ pub fn body<'a>(state: &'a State, log: &LogPane) -> Element<'a, Message> {
     } else {
         column(board.lines.iter().map(|l| line_view(l, now, offset))).into()
     };
+    // Anchored at the end, the offset counts from the newest line: a log at rest sits
+    // there and stays there as lines arrive. The anchor belongs to the scrollbar, which
+    // `direction` replaces whole, so it is set on the scrollbar given to it.
+    let scrollbar = thin_scrollbar().anchor(scrollable::Anchor::End);
     let scroll = scrollable(container(lines).padding([6, 10]).width(Length::Fill))
-        .anchor_bottom()
         .width(Length::Fill)
         .height(Length::Fill)
-        .direction(scrollable::Direction::Vertical(thin_scrollbar()))
+        .direction(scrollable::Direction::Vertical(scrollbar))
         .style(thin_scrollbar_style);
     column![scroll, hline(), status_line(session, &board)].width(Length::Fill).height(Length::Fill).into()
 }

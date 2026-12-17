@@ -7,6 +7,10 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+### Fixed
+- **The activity log keeps its newest line in view.** It stayed at its first lines while
+  new ones arrived below, out of sight. It now follows the newest line, as a terminal does.
+
 ## [1.9.0] - 2026-12-17
 
 ### Added

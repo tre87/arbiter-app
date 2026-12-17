@@ -566,6 +566,11 @@ nothing of it remains.
   what the unreleased first version wrote), not a variant: `SavedNode` is externally
   tagged, so a new variant would make an older build drop the whole layout; as a field an
   older build restores the log as a plain terminal.
+- **It follows the newest line by its scrollbar's anchor** (`Anchor::End`: the offset
+  counts from the end, so a log at rest stays at the bottom as lines arrive, and a fresh
+  widget state, after a workspace switch or a move, starts there too). Set it on the
+  `Scrollbar` passed to `direction`: `direction` replaces the scrollbar whole, and an
+  `anchor_bottom()` called before it was silently undone, which shipped in 1.9.0.
 - **True idle.** The log asks for no clock. A line arrives on a hook event, and a running
   call's elapsed time moves only with the tick a working agent already has; otherwise it
   is a still. Measured: 0.0% CPU with a log on screen once the calls stopped.
