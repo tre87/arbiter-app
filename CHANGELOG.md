@@ -7,6 +7,8 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-26
+
 ### Added
 - **The activity log shows when Claude is thinking.** Between tool calls a `thinking` line
   counts up at the bottom of the log, so a quiet stretch no longer looks like nothing is
