@@ -7,6 +7,24 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+### Added
+- **The activity log shows when Claude is thinking.** Between tool calls a `thinking` line
+  counts up at the bottom of the log, so a quiet stretch no longer looks like nothing is
+  happening. One that lasted five seconds or more stays as a dim `thought 14s` line with
+  its place on the turn's timeline. It covers writing too: Claude does not say which of
+  the two it is doing.
+
+### Changed
+- **The activity log starts over at a new prompt.** Once Claude has finished, your next
+  prompt clears the log for its own lines. The turn just finished folds to its prompt
+  line and can still be opened; older prompts are one recap line each, with the time they
+  took, calls, files and lines changed, and whether you stopped them. A follow-up sent
+  while Claude works, or a sub-agent reporting back, clears nothing.
+- **The activity log's menu lists only terminals it can follow:** those in the same
+  workspace with Claude running. It used to list every terminal in every workspace.
+- **A very long turn's summary counts every call,** also those that have scrolled out of
+  the log's 400 lines.
+
 ## [1.10.0] - 2026-12-17
 
 ### Added

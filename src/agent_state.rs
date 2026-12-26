@@ -215,8 +215,9 @@ pub struct AgentHandle {
     /// so the next connection resumes that very conversation; cleared once the agent is
     /// seen to have exited, or says the conversation is gone.
     remote_session: Mutex<Option<String>>,
-    /// What the agent has been doing, for the activity log. Fed by
-    /// `apply` and nothing else; it never decides the lifecycle.
+    /// What the agent has been doing, for the activity log. Fed by `apply`, and by what no
+    /// hook says: the user's Esc, a chooser closing, a queued prompt taken up. It never
+    /// decides the lifecycle.
     activity: Mutex<crate::activity::Board>,
 }
 
@@ -1089,6 +1090,9 @@ impl AgentHandle {
             if crate::debug::debug_enabled() {
                 crate::debug::debug_log(&format!("stop: prompts_open={open} queued={queued} woken_since={woken_since}"));
             }
+            if queued {
+                h.activity.lock().unwrap().taken_up(stopped_ms);
+            }
             if !woken_since && !queued && !h.waiting_on_agents() {
                 h.count_finish();
             }
@@ -1812,6 +1816,27 @@ mod tests {
         ev(AgentEvent::TurnEnded);
         settle();
         assert_eq!(h.finish_seq(), 2);
+    }
+
+    // The activity log starts over at a prompt that follows finished work. The Stop between
+    // a turn and the queued prompt taken up after it is not that.
+    #[test]
+    fn a_queued_prompt_taken_up_keeps_the_activity_log_going() {
+        let h = handle();
+        let ev = |e: AgentEvent| h.apply(AgentKind::Claude, Some("s1"), &e);
+        let settle = || std::thread::sleep(Duration::from_millis(super::STOP_CONFIRM_MS + 80));
+        ev(AgentEvent::PromptTyped);
+        h.working_row_edge(true, true);
+        ev(AgentEvent::PromptTyped);
+        ev(AgentEvent::TurnEnded);
+        settle();
+        ev(AgentEvent::PromptTyped);
+        assert_eq!(h.activity().job, 1, "the queued prompt's turn is running");
+        h.working_row_edge(false, true);
+        ev(AgentEvent::TurnEnded);
+        settle();
+        ev(AgentEvent::PromptTyped);
+        assert_eq!(h.activity().job, 4);
     }
 
     // The row is gone because the user scrolled, not because the turn ended.

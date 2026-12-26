@@ -194,28 +194,66 @@ pub enum Line {
     /// A sub-agent started: its calls hang under this line. `slot` tells its threads
     /// apart (the UI gives each a colour); `name` is its type, empty when unknown.
     Thread { slot: u8, name: String, at_ms: u64 },
+    /// The main loop had nothing running in the middle of a turn: the agent was thinking,
+    /// or writing a reply or its next call, which no hook tells apart. `ended_ms` is None
+    /// for the stretch it is in now, found only in a drawing's copy (`Board::add_thinking`).
+    Thought { started_ms: u64, ended_ms: Option<u64> },
+    /// What is left of an older prompt once its lines are gone: when it was sent, and what
+    /// was done for it.
+    Recap { at_ms: u64, tally: Tally },
 }
 
-/// Lines kept per pane.
+/// Lines kept per pane, the recaps at the top not counted.
 const KEEP: usize = 400;
+/// Lines of recap kept: a few days of prompts.
+const RECAPS: usize = 200;
 /// Ends that may arrive before their starts (the hooks run async, so two processes race).
 const EARLY_ENDS: usize = 32;
 /// Sub-agents remembered by id, for the thread their late calls belong to.
 const THREADS: usize = 64;
+/// The shortest thought that gets a line. Every call has a second or two of the agent
+/// writing it before it, and a line for each would double the log.
+const THOUGHT_MIN_MS: u64 = 5_000;
+/// How long the agent has been at it before the log says so: long enough that a quick run
+/// of calls does not flicker.
+const THINKING_MIN_MS: u64 = 1_000;
+/// How late after an Esc a call's start can still be one from before it: a hook process,
+/// and the event log's debounce.
+const STRAGGLER_MS: u64 = 1_000;
+/// How far back `Board::starts` goes.
+pub const PACE_MINUTES: usize = 12;
 
 /// What one pane's agent has been doing, across its conversations.
+///
+/// A prompt sent once the work before it is over starts the log over: that work stays
+/// whole, for the UI to show folded, and whatever was kept before it shrinks to a recap
+/// line per prompt. A prompt sent while the agent works belongs to the work under way.
 #[derive(Clone, Debug, Default)]
 pub struct Board {
-    /// Oldest first, at most `KEEP`.
+    /// Oldest first: the recaps, the work finished last, the work under way.
     pub lines: VecDeque<Line>,
+    /// How many of `lines`, from the front, are recaps and the conversation marks among
+    /// them. The rest are at most `KEEP`.
+    kept: usize,
+    /// The turn the work under way (or, between prompts, just finished) began with. The
+    /// turns before it are over and done.
+    pub job: u32,
     /// Tool calls in the current conversation.
     pub calls: u32,
+    /// When each call of the last `PACE_MINUTES` started, oldest first. Kept apart from
+    /// the lines, which go sooner.
+    pub starts: VecDeque<u64>,
     /// Sub-agents running now, by the agent's ids, oldest first.
     pub subagents: Vec<String>,
     /// The conversation the log is in now.
     session: Option<String>,
     /// When the turn now running started, at its prompt or report (0 = none).
     turn_ms: u64,
+    /// Since when the turn's main loop has had nothing running (0 = it has, or no turn is).
+    quiet_ms: u64,
+    /// When the user pressed Esc or Ctrl+C in the work under way, which nothing has shown
+    /// to go on since. No hook says a turn was stopped, so this is all that does.
+    stopped_ms: Option<u64>,
     /// Prompts so far, which number the turns (`Mark::Prompt`). Never reset, so a
     /// number means one turn for as long as the log lives.
     turns: u32,
@@ -223,6 +261,19 @@ pub struct Board {
     threads: Vec<(String, u8)>,
     next_slot: u8,
     early_ends: Vec<EarlyEnd>,
+    sheds: Vec<Shed>,
+}
+
+/// What the lines a turn has lost to `KEEP` add up to, so its tally still counts them.
+#[derive(Clone, Debug, Default)]
+struct Shed {
+    /// The turn, by `Mark::Prompt` number.
+    turn: u32,
+    /// All of them.
+    group: Acc,
+    /// Those since the last turn end or report among them: the start of the turn that the
+    /// oldest line left belongs to.
+    open: Acc,
 }
 
 /// A call's end heard before its start, kept for the start that follows.
@@ -247,6 +298,8 @@ pub struct Tally {
     pub mix: [u16; Category::ALL.len()],
     /// From its prompt (or report) to its end, when known.
     pub took_ms: Option<u64>,
+    /// The user stopped it. Only a prompt's tally says so.
+    pub stopped: bool,
 }
 
 /// What a line needs from the lines around it to be drawn (see `Board::shape`).
@@ -272,7 +325,7 @@ impl Board {
         self.calls = 0;
         self.subagents.clear();
         self.threads.clear();
-        self.turn_ms = 0;
+        self.end_turn();
         self.mark(Mark::Conversation, now);
     }
 
@@ -280,6 +333,12 @@ impl Board {
     pub fn tool_started(&mut self, id: &str, c: Classified, sub: Option<&str>, now: u64) {
         if self.call_mut(id).is_some() || self.pending_of(id).is_some() {
             return;
+        }
+        if self.stopped_ms.is_some_and(|at| now.saturating_sub(at) > STRAGGLER_MS) {
+            self.stopped_ms = None;
+        }
+        if sub.is_none() {
+            self.end_quiet(now);
         }
         let thread = sub.map(|s| self.thread(s, "", now));
         let early = self.early_ends.iter().position(|e| e.id == id).map(|i| self.early_ends.remove(i));
@@ -299,6 +358,10 @@ impl Board {
             None => (Status::Running, None, None, None),
         };
         self.calls += 1;
+        self.starts.push_back(now);
+        while self.starts.front().is_some_and(|&at| now.saturating_sub(at) >= PACE_MINUTES as u64 * 60_000) {
+            self.starts.pop_front();
+        }
         self.push(Line::Call(Call {
             id: id.to_string(),
             category: c.category,
@@ -314,12 +377,18 @@ impl Board {
         }));
         if let Some(e) = early {
             self.resolve_pending(id, e.status, e.took_ms, e.at.max(now));
+            self.note_quiet(now);
         }
     }
 
     /// A call ended; `took_ms` is how long it ran by the agent's own measure, if it said,
     /// and `lines` what it changed in a file.
     pub fn tool_ended(&mut self, id: &str, status: Status, took_ms: Option<u64>, lines: Option<(u32, u32)>, now: u64) {
+        self.end_call(id, status, took_ms, lines, now);
+        self.note_quiet(now);
+    }
+
+    fn end_call(&mut self, id: &str, status: Status, took_ms: Option<u64>, lines: Option<(u32, u32)>, now: u64) {
         if self.pending_of(id).is_some() {
             self.resolve_pending(id, status, took_ms, now);
             if self.call_mut(id).is_none() {
@@ -352,6 +421,7 @@ impl Board {
             _ => Ask::Approval,
         };
         let about = (c.category, c.verb.clone(), c.label.clone());
+        self.end_quiet(now);
         let found = self.lines.iter().rposition(|l| {
             matches!(l, Line::Call(k) if k.status == Status::Running
                 && (k.category, k.verb.as_str(), k.label.as_str()) == (about.0, about.1.as_str(), about.2.as_str()))
@@ -365,8 +435,12 @@ impl Board {
         };
         // A question or a plan is the pending line alone: its call says nothing more.
         if let (Some(i), Ask::Question | Ask::Plan) = (found, ask) {
-            self.lines.remove(i);
-            self.calls = self.calls.saturating_sub(1);
+            if let Some(Line::Call(k)) = self.lines.remove(i) {
+                self.calls = self.calls.saturating_sub(1);
+                if let Some(s) = self.starts.iter().rposition(|&at| at == k.started_ms) {
+                    self.starts.remove(s);
+                }
+            }
         }
         let label = if ask == Ask::Approval { c.label } else { String::new() };
         self.push(Line::Pending(Pending {
@@ -393,8 +467,11 @@ impl Board {
     }
 
     /// The user pressed Esc or Ctrl+C. A dialog still up was answered no, and the call it
-    /// asked about never ran.
+    /// asked about never ran. The work under way counts as stopped unless it goes on.
     pub fn user_interrupted(&mut self, now: u64) {
+        if self.busy() {
+            self.stopped_ms = Some(now);
+        }
         let mut stopped = Vec::new();
         for line in self.lines.iter_mut() {
             if let Line::Pending(p) = line {
@@ -412,15 +489,153 @@ impl Board {
         }
     }
 
+    /// The user sent a prompt. With the work before it over, the log starts over for it.
     pub fn prompt(&mut self, now: u64) {
-        self.turn_ms = now;
+        if !self.busy() {
+            self.start_over(now);
+            self.subagents.clear();
+            self.job = self.turns + 1;
+        }
         self.turns += 1;
+        self.begin_turn(now);
         self.mark(Mark::Prompt(self.turns), now);
     }
 
     pub fn report(&mut self, now: u64) {
-        self.turn_ms = now;
+        self.begin_turn(now);
         self.mark(Mark::Report, now);
+    }
+
+    /// The turn that ended at `at` was followed at once by one for a prompt sent while it
+    /// ran, whose line is already in the log.
+    pub fn taken_up(&mut self, at: u64) {
+        if self.turn_ms == 0 {
+            self.begin_turn(at);
+        }
+    }
+
+    /// Whether work is under way: a turn, or sub-agents that will wake the agent for one.
+    fn busy(&self) -> bool {
+        self.stopped_ms.is_none() && (self.turn_ms != 0 || !self.subagents.is_empty())
+    }
+
+    fn begin_turn(&mut self, now: u64) {
+        self.turn_ms = now;
+        self.stopped_ms = None;
+        self.quiet_ms = 0;
+        self.note_quiet(now);
+    }
+
+    fn end_turn(&mut self) {
+        self.turn_ms = 0;
+        self.quiet_ms = 0;
+        self.stopped_ms = None;
+    }
+
+    /// If the turn's main loop has nothing running, it is the agent's own time from `now`,
+    /// or already was.
+    fn note_quiet(&mut self, now: u64) {
+        let running = self.lines.iter().any(|l| match l {
+            Line::Call(c) => c.thread.is_none() && c.status == Status::Running,
+            Line::Pending(p) => p.thread.is_none() && p.answer.is_none(),
+            _ => false,
+        });
+        if running {
+            self.quiet_ms = 0;
+        } else if self.quiet_ms == 0 && self.turn_ms != 0 {
+            self.quiet_ms = now;
+        }
+    }
+
+    /// The main loop is doing something again, or its turn is over: the thought before it
+    /// gets a line if it was long enough to wonder about.
+    fn end_quiet(&mut self, now: u64) {
+        let since = std::mem::take(&mut self.quiet_ms);
+        if since != 0 && now.saturating_sub(since) >= THOUGHT_MIN_MS {
+            self.push(Line::Thought { started_ms: since, ended_ms: Some(now) });
+        }
+    }
+
+    /// For a copy about to be drawn while the agent works: the thought it is in now, as
+    /// the last line. The board cannot tell a working agent from one a slash command left
+    /// idle, so that is the caller's to know.
+    pub fn add_thinking(&mut self, now: u64) {
+        let since = self.quiet_ms;
+        if since != 0 && self.stopped_ms.is_none() && now.saturating_sub(since) >= THINKING_MIN_MS {
+            self.lines.push_back(Line::Thought { started_ms: since, ended_ms: None });
+        }
+    }
+
+    /// A new prompt follows work that is over. That work stays whole; what was kept before
+    /// it goes to its recaps. Work that came to nothing (a slash command, a prompt taken
+    /// back before anything came of it) just goes, so it does not push the last out.
+    fn start_over(&mut self, now: u64) {
+        let Some(job) = self.prompt_line(self.job) else { return };
+        let came_to_something =
+            |l: &Line| !matches!(l, Line::Mark { mark: Mark::Prompt(_) | Mark::Interrupted | Mark::Conversation, .. });
+        if !self.lines.iter().skip(job).any(came_to_something) {
+            let rest = self.lines.split_off(job);
+            self.lines.extend(rest.into_iter().filter(|l| matches!(l, Line::Mark { mark: Mark::Conversation, .. })));
+            return;
+        }
+        if let Some(at) = self.stopped_ms {
+            self.interrupted(at);
+        }
+        // Nothing runs any more, so a line still open lost its end.
+        let over = self.lines.iter().rev().find_map(|l| match l {
+            Line::Mark { mark: Mark::Done { .. } | Mark::Interrupted, at_ms } => Some(*at_ms),
+            _ => None,
+        });
+        let over = over.unwrap_or(now);
+        for line in self.lines.iter_mut() {
+            match line {
+                Line::Call(c) if c.status == Status::Running => {
+                    c.status = Status::Stopped;
+                    c.ended_ms = Some(over.max(c.started_ms));
+                }
+                Line::Pending(p) => p.answer(Answer::No, over.saturating_sub(p.started_ms)),
+                _ => {}
+            }
+        }
+        self.recap_before_job();
+    }
+
+    /// The lines before the job's prompt become a recap per prompt that came to something.
+    /// The marks of new conversations stay among them, one where several follow each other.
+    fn recap_before_job(&mut self) {
+        let Some(job) = self.prompt_line(self.job).filter(|&i| i > self.kept) else { return };
+        // All of it is over, so the time now plays no part.
+        let shapes = self.shape(0);
+        let rest = self.lines.split_off(job);
+        let old = self.lines.split_off(self.kept);
+        for (line, shape) in old.into_iter().zip(&shapes[self.kept..]) {
+            match line {
+                Line::Mark { mark: Mark::Prompt(_), at_ms } => {
+                    if let Some(tally) = shape.tally.filter(|t| t.took_ms.is_some()) {
+                        self.lines.push_back(Line::Recap { at_ms, tally });
+                    }
+                }
+                Line::Mark { mark: Mark::Conversation, .. } => {
+                    if matches!(self.lines.back(), Some(Line::Mark { .. })) {
+                        self.lines.pop_back();
+                    }
+                    self.lines.push_back(line);
+                }
+                _ => {}
+            }
+        }
+        while self.lines.len() > RECAPS {
+            self.lines.pop_front();
+        }
+        self.kept = self.lines.len();
+        self.lines.extend(rest);
+        let job = self.job;
+        self.sheds.retain(|s| s.turn >= job);
+    }
+
+    /// Where the line of the prompt that started `turn` is.
+    fn prompt_line(&self, turn: u32) -> Option<usize> {
+        self.lines.iter().position(|l| matches!(l, Line::Mark { mark: Mark::Prompt(t), .. } if *t == turn))
     }
 
     /// The agent's turn is over. Whatever its main loop still has running never got an
@@ -448,7 +663,8 @@ impl Board {
             }
         }
         let took_ms = (self.turn_ms != 0).then(|| now.saturating_sub(self.turn_ms));
-        self.turn_ms = 0;
+        self.end_quiet(now);
+        self.end_turn();
         self.mark(Mark::Done { took_ms, waiting: self.subagents.len() as u32 }, now);
     }
 
@@ -464,7 +680,7 @@ impl Board {
             }
         }
         self.subagents.clear();
-        self.turn_ms = 0;
+        self.end_turn();
         self.mark(Mark::Interrupted, now);
     }
 
@@ -569,27 +785,46 @@ impl Board {
     /// heard after a turn's end, from a sub-agent left running, make a turn of their own.
     /// A prompt's tally covers everything to the next prompt, the reports included.
     pub fn shape(&self, now: u64) -> Vec<Shape> {
+        // The prompt whose lines are being counted.
+        struct Group {
+            /// Where its line is, and when it was sent.
+            line: usize,
+            at: u64,
+            acc: Acc,
+            /// Whether the last of its turns is over.
+            over: bool,
+            stopped: bool,
+        }
+        impl Group {
+            fn close(self, out: &mut [Shape]) {
+                out[self.line].tally = Some(Tally { stopped: self.stopped, ..self.acc.tally(self.at, None) });
+            }
+        }
         let mut out = vec![Shape::default(); self.lines.len()];
         let mut turn = Acc::default();
-        // The prompt whose lines are being counted: its index, its time, what they did,
-        // and whether the last of its turns is over.
-        let mut group: Option<(usize, u64, Acc, bool)> = None;
+        let mut group: Option<Group> = None;
         for (i, line) in self.lines.iter().enumerate() {
             match line {
                 Line::Mark { mark, at_ms } => match mark {
-                    Mark::Prompt(_) | Mark::Report | Mark::Conversation => {
+                    Mark::Prompt(n) => {
                         turn.close(None, &mut out);
-                        if !matches!(mark, Mark::Report) {
-                            if let Some(g) = group.take() {
-                                out[g.0].tally = Some(g.2.tally(g.1, None));
-                            }
+                        if let Some(g) = group.take() {
+                            g.close(&mut out);
                         }
-                        if matches!(mark, Mark::Prompt(_)) {
-                            group = Some((i, *at_ms, Acc::default(), false));
+                        let shed = self.sheds.iter().find(|s| s.turn == *n).cloned().unwrap_or_default();
+                        turn = shed.open;
+                        turn.start.get_or_insert(*at_ms);
+                        group = Some(Group { line: i, at: *at_ms, acc: shed.group, over: false, stopped: false });
+                    }
+                    Mark::Conversation => {
+                        turn.close(None, &mut out);
+                        if let Some(g) = group.take() {
+                            g.close(&mut out);
                         }
-                        if !matches!(mark, Mark::Conversation) {
-                            turn.start = Some(*at_ms);
-                        }
+                    }
+                    Mark::Report => {
+                        turn.close(None, &mut out);
+                        turn.start = Some(*at_ms);
                     }
                     Mark::Done { took_ms, waiting } => {
                         let mut tally = turn.tally(turn.start.unwrap_or(*at_ms), Some(*at_ms));
@@ -597,46 +832,37 @@ impl Board {
                         out[i].tally = Some(tally);
                         turn.close(Some(*at_ms), &mut out);
                         if let Some(g) = group.as_mut() {
-                            g.2.end = g.2.end.max(*at_ms);
-                            g.3 = *waiting == 0;
+                            g.acc.count(*at_ms, None);
+                            g.over = *waiting == 0;
+                            g.stopped = false;
                         }
                     }
                     Mark::Interrupted => {
                         turn.close(Some(*at_ms), &mut out);
                         if let Some(g) = group.as_mut() {
-                            g.2.end = g.2.end.max(*at_ms);
-                            g.3 = true;
+                            g.acc.count(*at_ms, None);
+                            g.over = true;
+                            g.stopped = true;
                         }
                     }
                 },
-                Line::Call(c) => {
-                    let end = c.started_ms + c.duration(now);
-                    turn.start.get_or_insert(c.started_ms);
-                    turn.add(i, end, Some(c));
+                Line::Call(_) | Line::Pending(_) | Line::Thought { .. } => {
+                    let Some((start, end, open)) = line.span(now) else { continue };
+                    let call = if let Line::Call(c) = line { Some(c) } else { None };
+                    turn.start.get_or_insert(start);
+                    turn.members.push(i);
+                    turn.count(end, call);
                     if let Some(g) = group.as_mut() {
-                        g.2.add(i, end, Some(c));
-                        if c.status == Status::Running {
-                            g.3 = false;
-                        }
+                        g.acc.count(end, call);
+                        g.over &= !open;
                     }
                 }
-                Line::Pending(p) => {
-                    let end = p.started_ms + p.duration(now);
-                    turn.start.get_or_insert(p.started_ms);
-                    turn.add(i, end, None);
-                    if let Some(g) = group.as_mut() {
-                        g.2.end = g.2.end.max(end);
-                        if p.answer.is_none() {
-                            g.3 = false;
-                        }
-                    }
-                }
-                Line::Thread { .. } => {}
+                Line::Thread { .. } | Line::Recap { .. } => {}
             }
         }
         turn.close(None, &mut out);
-        if let Some((i, at, acc, true)) = group {
-            out[i].tally = Some(acc.tally(at, None));
+        if let Some(g) = group.filter(|g| g.over) {
+            g.close(&mut out);
         }
         out
     }
@@ -647,22 +873,67 @@ impl Board {
 
     fn push(&mut self, line: Line) {
         self.lines.push_back(line);
-        while self.lines.len() > KEEP {
-            // A call still running outlasts finished lines: its end is still to come.
-            match self.lines.iter().position(|l| !matches!(l, Line::Call(c) if c.status == Status::Running)) {
-                Some(i) => {
-                    self.lines.remove(i);
-                }
-                None => {
-                    self.lines.pop_front();
-                }
+        if self.lines.len() - self.kept > KEEP {
+            self.recap_before_job();
+        }
+        while self.lines.len() - self.kept > KEEP {
+            self.shed_oldest();
+        }
+    }
+
+    /// Drops the oldest line of the work under way, counted in its turn's `Shed`. A call
+    /// still running outlasts finished lines, its end being still to come, and so does a
+    /// prompt, whose recap is to come.
+    fn shed_oldest(&mut self) {
+        let stays = |l: &Line| match l {
+            Line::Call(c) => c.status == Status::Running,
+            Line::Mark { mark, .. } => matches!(mark, Mark::Prompt(_)),
+            _ => false,
+        };
+        let at = (self.kept..self.lines.len()).find(|&i| !stays(&self.lines[i])).unwrap_or(self.kept);
+        let Some(line) = self.lines.remove(at) else { return };
+        let prompt = self.lines.iter().take(at).rev().find_map(|l| match l {
+            Line::Mark { mark: Mark::Prompt(t), .. } => Some(*t),
+            _ => None,
+        });
+        let Some(turn) = prompt else { return };
+        let i = self.sheds.iter().position(|s| s.turn == turn).unwrap_or_else(|| {
+            self.sheds.push(Shed { turn, ..Shed::default() });
+            self.sheds.len() - 1
+        });
+        let shed = &mut self.sheds[i];
+        match &line {
+            Line::Mark { mark, at_ms } => {
+                shed.group.count(*at_ms, None);
+                shed.open = Acc { start: (*mark == Mark::Report).then_some(*at_ms), ..Acc::default() };
+            }
+            _ => {
+                let Some((_, end, _)) = line.span(0) else { return };
+                let call = if let Line::Call(c) = &line { Some(c) } else { None };
+                shed.group.count(end, call);
+                shed.open.count(end, call);
             }
         }
     }
 }
 
+impl Line {
+    /// When a line that takes time began, when it ended (or how far it has got at `now`),
+    /// and whether it is still open. None for one that marks a moment.
+    fn span(&self, now: u64) -> Option<(u64, u64, bool)> {
+        match self {
+            Line::Call(c) => Some((c.started_ms, c.started_ms + c.duration(now), c.status == Status::Running)),
+            Line::Pending(p) => Some((p.started_ms, p.started_ms + p.duration(now), p.answer.is_none())),
+            Line::Thought { started_ms, ended_ms } => {
+                Some((*started_ms, ended_ms.unwrap_or(now).max(*started_ms), ended_ms.is_none()))
+            }
+            Line::Mark { .. } | Line::Thread { .. } | Line::Recap { .. } => None,
+        }
+    }
+}
+
 /// Lines being gathered into a turn or a prompt's group, for `Board::shape`.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct Acc {
     start: Option<u64>,
     members: Vec<usize>,
@@ -676,8 +947,8 @@ struct Acc {
 }
 
 impl Acc {
-    fn add(&mut self, i: usize, end: u64, call: Option<&Call>) {
-        self.members.push(i);
+    /// Counts in a line that ended at `end`, and what it did if it was a call.
+    fn count(&mut self, end: u64, call: Option<&Call>) {
         self.end = self.end.max(end);
         let Some(c) = call else { return };
         self.calls += 1;
@@ -692,6 +963,7 @@ impl Acc {
         }
     }
 
+    /// `took_ms` is None when nothing was counted in, so there is no end to measure to.
     fn tally(&self, start: u64, end: Option<u64>) -> Tally {
         let end = end.unwrap_or(self.end).max(self.end);
         Tally {
@@ -700,7 +972,8 @@ impl Acc {
             added: self.added,
             removed: self.removed,
             mix: self.mix,
-            took_ms: Some(end.saturating_sub(start)),
+            took_ms: (end != 0).then(|| end.saturating_sub(start)),
+            stopped: false,
         }
     }
 
@@ -1580,6 +1853,196 @@ mod tests {
         assert!(calls(&b).is_empty());
         b.user_interrupted(2_000);
         assert_eq!(pendings(&b)[0].outcome(), Some("dismissed"));
+    }
+
+    /// Each line as a word, to read a whole log at a glance.
+    fn kinds(b: &Board) -> Vec<&'static str> {
+        let kind = |l: &Line| match l {
+            Line::Call(_) => "call",
+            Line::Pending(_) => "pending",
+            Line::Thread { .. } => "thread",
+            Line::Thought { .. } => "thought",
+            Line::Recap { .. } => "recap",
+            Line::Mark { mark, .. } => match mark {
+                Mark::Prompt(_) => "prompt",
+                Mark::Report => "report",
+                Mark::Done { .. } => "done",
+                Mark::Interrupted => "stopped",
+                Mark::Conversation => "session",
+            },
+        };
+        b.lines.iter().map(kind).collect()
+    }
+
+    fn recaps(b: &Board) -> Vec<(u64, Tally)> {
+        b.lines.iter().filter_map(|l| if let Line::Recap { at_ms, tally } = l { Some((*at_ms, *tally)) } else { None }).collect()
+    }
+
+    /// A whole turn: a prompt at `at`, one edit, and its end 1 s later.
+    fn turn(b: &mut Board, at: u64) {
+        b.prompt(at);
+        b.tool_started(&format!("t{at}"), edit("/r/a.rs"), None, at + 100);
+        b.tool_ended(&format!("t{at}"), Status::Ok, Some(10), Some((3, 1)), at + 200);
+        b.turn_ended(at + 1_000);
+    }
+
+    #[test]
+    fn a_prompt_after_finished_work_starts_the_log_over() {
+        let mut b = Board::default();
+        b.bind("s1", 1);
+        turn(&mut b, 10_000);
+        assert_eq!(b.job, 1);
+        turn(&mut b, 20_000);
+        assert_eq!(kinds(&b), ["session", "prompt", "call", "done", "prompt", "call", "done"], "the last one stays whole");
+        assert_eq!(b.job, 2);
+        turn(&mut b, 30_000);
+        assert_eq!(kinds(&b), ["session", "recap", "prompt", "call", "done", "prompt", "call", "done"]);
+        let (at, t) = recaps(&b)[0];
+        assert_eq!((at, t.calls, t.files, t.added, t.removed, t.took_ms, t.stopped), (10_000, 1, 1, 3, 1, Some(1_000), false));
+        assert!(b.shape(31_000)[2].tally.is_some(), "and the work before the last can be folded");
+        for i in 4..300 {
+            turn(&mut b, i * 10_000);
+        }
+        assert_eq!(recaps(&b).len(), RECAPS);
+        assert_eq!(b.lines.len(), RECAPS + 6, "days of prompts stay a page");
+    }
+
+    #[test]
+    fn the_log_is_not_cleared_while_work_goes_on() {
+        let mut b = Board::default();
+        turn(&mut b, 10_000);
+        // A follow-up sent mid-turn, and taken up when the turn ends.
+        b.prompt(20_000);
+        b.prompt(20_500);
+        b.turn_ended(21_000);
+        b.taken_up(21_000);
+        b.prompt(21_500);
+        b.subagent_started("a1", "Explore", 22_000);
+        b.turn_ended(23_000);
+        // Paused on a sub-agent, then woken by it.
+        b.prompt(24_000);
+        b.turn_ended(24_500);
+        b.subagent_stopped("a1");
+        b.report(25_000);
+        b.prompt(25_500);
+        b.turn_ended(26_000);
+        assert_eq!((b.job, recaps(&b).len()), (2, 0));
+        b.prompt(30_000);
+        assert_eq!((b.job, recaps(&b).len()), (7, 1), "over at last");
+    }
+
+    #[test]
+    fn a_turn_stopped_with_esc_is_over_and_says_so() {
+        let mut b = Board::default();
+        b.prompt(1_000);
+        b.tool_started("t1", bash("cargo"), None, 1_100);
+        b.user_interrupted(3_000);
+        turn(&mut b, 10_000);
+        assert_eq!(kinds(&b), ["prompt", "call", "stopped", "prompt", "call", "done"]);
+        assert_eq!(calls(&b)[0].status, Status::Stopped);
+        turn(&mut b, 20_000);
+        let (_, t) = recaps(&b)[0];
+        assert_eq!((t.stopped, t.took_ms), (true, Some(2_000)));
+
+        // An Esc that only closed a list of completions: the calls go on, so does the turn.
+        let mut b = Board::default();
+        b.prompt(1_000);
+        b.user_interrupted(2_000);
+        b.tool_started("t1", bash("cargo"), None, 9_000);
+        b.prompt(9_500);
+        assert_eq!(b.job, 1);
+    }
+
+    #[test]
+    fn a_slash_command_does_not_push_the_last_turn_out() {
+        let mut b = Board::default();
+        turn(&mut b, 10_000);
+        turn(&mut b, 20_000);
+        // `/model`, closed with Esc, twice; then one that ran, and a prompt after it.
+        for at in [30_000, 31_000] {
+            b.prompt(at);
+            b.user_interrupted(at + 500);
+        }
+        b.prompt(32_000);
+        b.prompt(40_000);
+        assert_eq!(kinds(&b), ["recap", "prompt", "call", "done", "prompt", "prompt"], "the last turn with work in it is still whole");
+        b.turn_ended(41_000);
+        turn(&mut b, 50_000);
+        turn(&mut b, 60_000);
+        assert_eq!(recaps(&b).iter().map(|r| r.0).collect::<Vec<_>>(), [10_000, 20_000, 40_000], "and leaves no recap");
+    }
+
+    #[test]
+    fn a_long_thought_gets_a_line_and_the_one_under_way_shows() {
+        let live = |b: &Board, now: u64| {
+            let mut copy = b.clone();
+            copy.add_thinking(now);
+            match copy.lines.back() {
+                Some(Line::Thought { started_ms, ended_ms: None }) => Some(*started_ms),
+                _ => None,
+            }
+        };
+        let mut b = Board::default();
+        assert_eq!(live(&b, 9_000), None, "no turn, no thought");
+        b.prompt(10_000);
+        assert_eq!(live(&b, 10_500), None, "not at once");
+        assert_eq!(live(&b, 12_000), Some(10_000));
+        b.tool_started("t1", bash("ls"), None, 18_000);
+        assert_eq!(live(&b, 30_000), None, "a call is running");
+        b.tool_started("t2", bash("ls"), None, 18_100);
+        b.tool_ended("t1", Status::Ok, None, None, 19_000);
+        assert_eq!(live(&b, 30_000), None, "so is the other");
+        b.tool_ended("t2", Status::Ok, None, None, 20_000);
+        assert_eq!(live(&b, 22_000), Some(20_000));
+        // A sub-agent's calls are not the main loop's.
+        b.tool_started("s1", bash("ls"), Some("a1"), 21_000);
+        assert_eq!(live(&b, 22_000), Some(20_000));
+        b.tool_ended("s1", Status::Ok, None, None, 21_500);
+        b.tool_started("t3", bash("ls"), None, 22_000);
+        b.tool_ended("t3", Status::Ok, None, None, 23_000);
+        b.turn_ended(30_000);
+        assert_eq!(live(&b, 40_000), None);
+        let thoughts: Vec<(u64, u64)> = b
+            .lines
+            .iter()
+            .filter_map(|l| if let Line::Thought { started_ms, ended_ms: Some(e) } = l { Some((*started_ms, *e)) } else { None })
+            .collect();
+        assert_eq!(thoughts, [(10_000, 18_000), (23_000, 30_000)], "the 2 s before t3 are not worth a line");
+
+        b.prompt(50_000);
+        b.user_interrupted(53_000);
+        assert_eq!(live(&b, 55_000), None, "stopped");
+    }
+
+    #[test]
+    fn a_turn_longer_than_the_log_still_counts_every_call() {
+        let mut b = Board::default();
+        turn(&mut b, 1_000);
+        b.prompt(10_000);
+        let n = KEEP as u64 * 2;
+        for i in 0..n {
+            b.tool_started(&format!("x{i}"), edit(&format!("/r/{}.rs", i % 7)), None, 10_100 + i);
+            b.tool_ended(&format!("x{i}"), Status::Ok, Some(1), Some((1, 0)), 10_100 + i);
+        }
+        b.turn_ended(20_000);
+        assert_eq!(kinds(&b)[..2], ["recap", "prompt"], "the finished turn made room first, and the prompt stays");
+        assert_eq!(b.lines.len(), KEEP + 1);
+        let shapes = b.shape(20_000);
+        for t in [shapes[1].tally, shapes[KEEP].tally] {
+            let t = t.expect("over");
+            assert_eq!((t.calls, t.files, t.added, t.took_ms), (n as u32, 7, n as u32, Some(10_000)));
+        }
+    }
+
+    #[test]
+    fn the_pace_outlives_the_lines() {
+        let mut b = Board::default();
+        for at in [10_000, 20_000, 30_000, 40_000] {
+            turn(&mut b, at);
+        }
+        assert_eq!((calls(&b).len(), b.starts.len()), (2, 4));
+        turn(&mut b, 10_000 + PACE_MINUTES as u64 * 60_000);
+        assert_eq!(b.starts.len(), 4, "the first is too old to count");
     }
 
     #[test]

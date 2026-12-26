@@ -553,14 +553,36 @@ nothing of it remains.
   approval is drawn from its end less Claude's duration, where it really ran. A `done`
   line and a folded prompt get a `Tally` (calls, files, lines, the mix of kinds). A
   prompt's tally exists only once its turn is over, so only a finished turn can be
-  folded (`LogPane::folded`, by `Mark::Prompt` number, emptied when the log follows
-  another terminal).
-- **The log lives on `AgentHandle`** (`activity: activity::Board`, fed only by `apply`,
-  never deciding the lifecycle), copied for drawing (`Session::activity`). At most 400
-  lines; a running call outlasts finished lines when it is full. A new conversation id
-  adds a mark and starts the call count over, the old lines stay; the same id again (a
-  compaction) changes nothing. `agent_watch` calls `wake_ui` after tool events, since
-  they change nothing else on screen.
+  folded (`LogPane::folded` and `opened`, by `Mark::Prompt` number, emptied when the log
+  follows another terminal).
+- **A prompt that follows finished work starts the log over (2026-12-26).**
+  `Board::prompt` keeps the work just finished whole, shown folded (its turns are below
+  `Board::job`; `LogPane::opened` holds those opened by hand), and turns what was kept
+  before it into one `Line::Recap` per prompt, at most `RECAPS`. "Finished" is
+  `Board::busy`: no turn open and no sub-agent running. What makes that hard:
+  - A prompt queued mid-turn is heard at once, and its turn follows a Stop with nothing
+    said in between. `count_stop` already tells that case by the hint and passes it on
+    (`Board::taken_up`), else the next prompt would read as following finished work.
+  - Esc fires no hook, so `user_interrupted` only notes the time (`stopped_ms`); a tool
+    call more than `STRAGGLER_MS` later takes it back (that Esc closed a completion
+    list), and the next prompt writes the `Interrupted` mark at the time of the Esc.
+  - A slash command fires `UserPromptSubmit` and may start no turn. Work that came to
+    nothing is dropped at the next prompt and does not push the last turn out.
+- **Thinking is the main loop with nothing running** (`Board::quiet_ms`, set when the
+  last main-loop call ends or a turn begins). No hook reports thinking, nor tells it from
+  writing a reply or the next call, whose PreToolUse comes only once the call is written.
+  A stretch of `THOUGHT_MIN_MS` or more gets a `Line::Thought`; the one under way is
+  added to the drawing's copy alone (`add_thinking`), and only while the lifecycle is
+  Working: the board cannot tell a working agent from one a slash command left idle.
+- **The log lives on `AgentHandle`** (`activity: activity::Board`, fed by `apply`, Esc,
+  the chooser closing and `count_stop`, never deciding the lifecycle), copied for drawing
+  (`Session::activity`). At most 400 lines beside the recaps; when it is full the
+  finished work goes to its recaps first, then the oldest lines, their calls still
+  counted (`Shed`). A running call and a prompt's line outlast the rest. The sparkline
+  has its own list of call times (`Board::starts`), since the lines go sooner. A new
+  conversation id adds a mark and starts the call count over, the old lines stay; the
+  same id again (a compaction) changes nothing. `agent_watch` calls `wake_ui` after tool
+  events and prompts, since they change nothing else on screen.
 - **A pane is a terminal or a log** (`PaneData::body`, `PaneBody::Term | Log`).
   Everything that drives a shell goes through `PaneData::term()`, which is None for a
   log, so typing, paste, attach, find, the overview, the tab dot, presize, the banner and
@@ -574,9 +596,9 @@ nothing of it remains.
 - **One menu for what a log shows and which terminal it follows**: the log header's
   sliders button (the filter's name in its colour while one is set) opens two columns,
   Show (Everything, each kind of work with calls, Pending; `LogPane::filter`, not saved)
-  and Follow (every terminal), a popup sized to its longest entry, not an iced
-  `pick_list`: a pick_list's options are as wide as its closed control, so a narrow pane
-  got a cramped list. The rule between the columns is a layer of a `stack` over them: in
+  and Follow (this workspace's terminals running Claude), a popup sized to its longest
+  entry, not an iced `pick_list`: a pick_list's options are as wide as its closed control,
+  so a narrow pane got a cramped list. The rule between the columns is a layer of a `stack` over them: in
   the row itself its Fill height made the row Fill (iced 0.13's `push` encloses child
   sizes), and the menu ran to the window's bottom. The header drops the name, then its
   icon as the pane narrows (`HEADER_*_MIN`), from the pane width `main_view` passes in;
@@ -606,9 +628,9 @@ nothing of it remains.
   widget state, after a workspace switch or a move, starts there too). Set it on the
   `Scrollbar` passed to `direction`: `direction` replaces the scrollbar whole, and an
   `anchor_bottom()` called before it was silently undone, which shipped in 1.9.0.
-- **True idle.** The log asks for no clock. A line arrives on a hook event, and a running
-  call's elapsed time, its bar and its spinner move only with the tick a working agent
-  already has; otherwise it is a still. A call waiting for permission shows an hourglass,
+- **True idle.** The log asks for no clock. A line arrives on a hook event, and the
+  elapsed time, bar and spinner of a running call or a thought move only with the tick a
+  working agent already has; otherwise it is a still. A call waiting for permission shows an hourglass,
   not a time: the agent is at a prompt then, no tick runs, and a count would stop dead.
   Measured: 0 CPU over 15 s with a log on screen once the turn ended (2026-12-17, debug
   build, macOS). A sub-agent with no stop holds the pane Working, and the tick with it,

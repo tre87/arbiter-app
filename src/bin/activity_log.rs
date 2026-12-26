@@ -2,8 +2,11 @@
 //! call the way a terminal would print it: the time, an icon and a verb in the colour of
 //! the kind of work, what the call was about, its place on its turn's timeline, and how
 //! long it took. A prompt, a turn's end, a sub-agent starting, a question or permission
-//! the agent waited on, and a new conversation are lines of their own. The model is
-//! `arbiter_native::activity`, fed by the agent's hooks.
+//! the agent waited on, a while spent thinking, and a new conversation are lines of their
+//! own. The model is `arbiter_native::activity`, fed by the agent's hooks.
+//!
+//! A prompt that follows finished work clears the log for its own lines: the work just
+//! finished folds to its prompt line, and older prompts are one recap line each.
 //!
 //! A log follows a terminal by `PaneData::history_id`, so it keeps following across a
 //! reconnect, a shell switch and every new conversation in that terminal. The two share a
@@ -14,7 +17,9 @@
 //! the UI), and a running call's time, its bar and its spinner move only with the tick a
 //! working agent already has.
 
-use arbiter_native::activity::{format_duration, Answer, Ask, Board, Call, Category, Line, Mark, Pending, Shape, Status, Tally};
+use arbiter_native::activity::{
+    format_duration, Answer, Ask, Board, Call, Category, Line, Mark, Pending, Shape, Status, Tally, PACE_MINUTES,
+};
 use iced::advanced::layout as alayout;
 use iced::advanced::renderer as arenderer;
 use iced::advanced::widget::{self as awidget, Widget};
@@ -32,23 +37,31 @@ pub struct LogPane {
     pub color: u8,
     /// The one kind of line it shows, or None for all of them.
     filter: Option<Filter>,
-    /// The turns folded to their prompt line, by `Mark::Prompt` number. Numbers are the
-    /// followed terminal's, so choosing another terminal empties this.
+    /// The turns of the work under way folded to their prompt line by hand, by
+    /// `Mark::Prompt` number. Numbers are the followed terminal's, so choosing another
+    /// terminal empties this and `opened`.
     folded: Vec<u32>,
+    /// The turns of the work before it unfolded by hand: those are folded otherwise.
+    opened: Vec<u32>,
 }
 
 impl LogPane {
     pub fn new(follows: Option<String>, color: u8) -> Self {
-        LogPane { follows, color, filter: None, folded: Vec::new() }
+        LogPane { follows, color, filter: None, folded: Vec::new(), opened: Vec::new() }
+    }
+
+    fn is_folded(&self, turn: u32, earlier: bool) -> bool {
+        if earlier { !self.opened.contains(&turn) } else { self.folded.contains(&turn) }
     }
 
     /// Whether the filter lets `line` through. A prompt, a turn's end and the like always
     /// show: they are what the lines are read by.
     fn shows(&self, line: &Line) -> bool {
         match (self.filter, line) {
-            (None, _) | (_, Line::Mark { .. }) => true,
+            (None, _) | (_, Line::Mark { .. } | Line::Recap { .. }) => true,
             (Some(f), Line::Call(c)) => f == Filter::Kind(c.category),
             (Some(f), Line::Pending(_)) => f == Filter::Pending,
+            (Some(_), Line::Thought { .. }) => false,
             (Some(f), Line::Thread { .. }) => f == Filter::Kind(Category::Agents),
         }
     }
@@ -111,8 +124,9 @@ pub enum Msg {
     Follow(pane_grid::Pane, String),
     /// Show only this kind of line in this log pane, or everything.
     SetFilter(pane_grid::Pane, Option<Filter>),
-    /// Fold or unfold this log pane's turn with that number.
-    Fold(pane_grid::Pane, u32),
+    /// Fold or unfold this log pane's turn with that number; true for a turn of the work
+    /// before the one under way.
+    Fold(pane_grid::Pane, u32, bool),
     /// Go to a pane, in whichever workspace it is.
     Show(usize, pane_grid::Pane),
 }
@@ -170,8 +184,7 @@ const SPARK_MIN: f32 = 260.0;
 /// the redraws a working agent's tick already makes.
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const SPIN_MS: u64 = 90;
-/// The sparkline: calls per minute over the last this many minutes.
-const SPARK_MINUTES: usize = 12;
+/// The sparkline's levels.
 const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 // Nerd Font codepoints (Font Awesome, Devicons, Material Design ranges), each checked
@@ -218,6 +231,7 @@ mod glyph {
     pub const LIST: char = '\u{F0CA}';
     pub const BELL: char = '\u{F0F3}';
     pub const BRAIN: char = '\u{F09D1}';
+    pub const LIGHTBULB: char = '\u{F0EB}';
     pub const CHECK: char = '\u{F00C}';
     pub const CROSS: char = '\u{F00D}';
     pub const HOURGLASS: char = '\u{F252}';
@@ -308,6 +322,7 @@ pub fn update(state: &mut State, msg: Msg) -> Task<Message> {
             if let Some(l) = state.active_mut().panes.get_mut(pane).and_then(|d| d.log_mut()) {
                 if l.follows.as_deref() != Some(hid.as_str()) {
                     l.folded.clear();
+                    l.opened.clear();
                 }
                 l.follows = Some(hid);
                 if let Some(c) = color {
@@ -322,13 +337,14 @@ pub fn update(state: &mut State, msg: Msg) -> Task<Message> {
                 l.filter = filter;
             }
         }
-        Msg::Fold(pane, turn) => {
+        Msg::Fold(pane, turn, earlier) => {
             if let Some(l) = state.active_mut().panes.get_mut(pane).and_then(|d| d.log_mut()) {
-                match l.folded.iter().position(|&t| t == turn) {
+                let by_hand = if earlier { &mut l.opened } else { &mut l.folded };
+                match by_hand.iter().position(|&t| t == turn) {
                     Some(i) => {
-                        l.folded.remove(i);
+                        by_hand.remove(i);
                     }
-                    None => l.folded.push(turn),
+                    None => by_hand.push(turn),
                 }
             }
         }
@@ -449,7 +465,7 @@ pub fn popup_view(state: &State, p: &Popup) -> Element<'static, Message> {
             }
             let show_rows = 1 + Category::ALL.iter().filter(|c| counts[c.index()] > 0).count() + usize::from(pending > 0);
 
-            let options = choices(state, state.active);
+            let options = choices(state);
             let longest = options.iter().map(|c| c.label.chars().count()).max().unwrap_or(0);
             let follow_w = (longest as f32 * 7.0 + 64.0).clamp(200.0, 440.0);
             let mut follow = column![menu_heading("Follow")];
@@ -458,7 +474,7 @@ pub fn popup_view(state: &State, p: &Popup) -> Element<'static, Message> {
                 follow = follow.push(follow_row(p.pane, c, current));
             }
             if options.is_empty() {
-                follow = follow.push(container(text("No terminal to follow").size(12).color(TXT_MUTED)).padding([6, 12]));
+                follow = follow.push(container(text("No Claude in this workspace").size(12).color(TXT_MUTED)).padding([6, 12]));
             }
             let cols = row![show.width(Length::Fixed(SHOW_W)), Space::with_width(1), follow.width(Length::Fixed(follow_w))];
             // A layer over the columns, which size the stack, so the rule is as tall as
@@ -623,26 +639,18 @@ struct Choice {
     label: String,
 }
 
-/// Every terminal, agent or not, named "Terminal 2 (Claude)", with " · Workspace 3" when
-/// it is in another workspace than the log.
-fn choices(state: &State, log_ws: usize) -> Vec<Choice> {
-    let mut out = Vec::new();
-    for (wi, ws) in state.workspaces.iter().enumerate() {
-        let mut panes = Vec::new();
-        leaf_panes(ws.panes.layout(), &mut panes);
-        for p in panes {
-            let Some((d, s)) = ws.panes.get(p).and_then(|d| Some((d, d.term()?))) else { continue };
-            let mut label = d.name.clone();
-            if let Some(a) = s.agent() {
-                label = format!("{label} ({})", a.display_name());
-            }
-            if wi != log_ws {
-                label = format!("{label} \u{00b7} {}", ws.name);
-            }
-            out.push(Choice { hid: d.history_id.clone(), label });
-        }
-    }
-    out
+/// The terminals of the workspace on screen, the log's own, whose agent has a log to
+/// follow (`offered`), in layout order.
+fn choices(state: &State) -> Vec<Choice> {
+    let ws = state.active();
+    let mut panes = Vec::new();
+    leaf_panes(ws.panes.layout(), &mut panes);
+    panes
+        .into_iter()
+        .filter_map(|p| ws.panes.get(p))
+        .filter(|d| d.term().is_some_and(offered))
+        .map(|d| Choice { hid: d.history_id.clone(), label: d.name.clone() })
+        .collect()
 }
 
 /// Pane widths under which the header gives up a part, so its pieces never overlap: the
@@ -729,8 +737,12 @@ pub fn body<'a>(state: &'a State, log: &LogPane, pane: pane_grid::Pane, width: f
             .center(Length::Fill)
             .into();
     };
-    let board = session.activity();
+    let mut board = session.activity();
     let ctx = Ctx { pane, now: now_ms(), offset: local_offset_secs(), bars: width >= BARS_MIN };
+    // Only while the agent works, which is also when a tick runs to move its time.
+    if session.agent_running() && matches!(session.agent_status().lifecycle, Lifecycle::Working) {
+        board.add_thinking(ctx.now);
+    }
     let lines: Element<'a, Message> = if board.lines.is_empty() {
         text("Waiting for the agent's first tool call.").size(TEXT_SIZE).font(MONO).color(TXT_MUTED).into()
     } else {
@@ -759,8 +771,10 @@ fn line_views(board: &Board, log: &LogPane, ctx: &Ctx) -> Vec<Element<'static, M
     while i < board.lines.len() {
         let line = &board.lines[i];
         if let Line::Mark { mark: Mark::Prompt(turn), at_ms } = line {
-            let folded = shapes[i].tally.is_some() && log.folded.contains(turn);
-            out.push(prompt_view(*turn, *at_ms, shapes[i].tally, folded, ctx));
+            let earlier = *turn < board.job;
+            let folded = shapes[i].tally.is_some() && log.is_folded(*turn, earlier);
+            let fold = Message::ActivityLog(Msg::Fold(ctx.pane, *turn, earlier));
+            out.push(prompt_view(*at_ms, shapes[i].tally, folded, fold, ctx));
             i += 1;
             if folded {
                 while i < board.lines.len()
@@ -806,16 +820,14 @@ fn status_line(session: &Session, board: &Board, now: u64, spark: bool) -> Eleme
     container(r).padding([4, 10]).width(Length::Fill).height(Length::Fixed(24.0)).clip(true).into()
 }
 
-/// Calls per minute over the last `SPARK_MINUTES`, oldest first, as block characters: a
+/// Calls per minute over the last `PACE_MINUTES`, oldest first, as block characters: a
 /// minute with none is the lowest block, dimmed.
 fn sparkline(board: &Board, now: u64) -> Vec<Piece> {
-    let mut bins = [0u32; SPARK_MINUTES];
-    for line in &board.lines {
-        if let Line::Call(c) = line {
-            let age = (now.saturating_sub(c.started_ms) / 60_000) as usize;
-            if age < SPARK_MINUTES {
-                bins[SPARK_MINUTES - 1 - age] += 1;
-            }
+    let mut bins = [0u32; PACE_MINUTES];
+    for at in &board.starts {
+        let age = (now.saturating_sub(*at) / 60_000) as usize;
+        if age < PACE_MINUTES {
+            bins[PACE_MINUTES - 1 - age] += 1;
         }
     }
     let max = bins.iter().copied().max().unwrap_or(0).max(1) as f32;
@@ -915,6 +927,25 @@ fn line_view(line: &Line, shape: Shape, asked: bool, ctx: &Ctx) -> Element<'stat
             }
             row_view(left, None, None, ctx)
         }
+        Line::Thought { started_ms, ended_ms } => {
+            let took = ended_ms.unwrap_or(ctx.now).saturating_sub(*started_ms);
+            let (color, verb, right) = match ended_ms {
+                None => (TXT_SECONDARY, "thinking", running_time(took, TXT_SECONDARY, ctx.now)),
+                Some(_) => (TXT_MUTED, "thought", vec![sp(format_duration(took), TXT_MUTED)]),
+            };
+            let mut left = vec![clock_span(*started_ms, ctx)];
+            left.extend(icon(glyph::LIGHTBULB, color));
+            left.push(sp(verb, color));
+            let bar = shape.timeline.map(|t| Strip::span(t, *started_ms, took, white_a(0.22)));
+            row_view(left, bar, Some(right), ctx)
+        }
+        Line::Recap { at_ms, tally } => {
+            let mut left = vec![clock_span(*at_ms, ctx)];
+            left.extend(icon(glyph::PROMPT, TXT_MUTED));
+            left.push(sp(format!("{:<VERB_W$}", "prompt"), TXT_SECONDARY));
+            left.extend(tally_spans(tally, ""));
+            row_view(left, Strip::mix(tally), None, ctx)
+        }
         Line::Mark { mark, at_ms } => {
             let mut left = vec![clock_span(*at_ms, ctx)];
             left.extend(mark_spans(*mark, shape.tally));
@@ -927,16 +958,15 @@ fn line_view(line: &Line, shape: Shape, asked: bool, ctx: &Ctx) -> Element<'stat
     }
 }
 
-/// A prompt line. A turn that is over shows a caret that folds it, and folded, what the
-/// whole of it did in place of its lines.
-fn prompt_view(turn: u32, at: u64, tally: Option<Tally>, folded: bool, ctx: &Ctx) -> Element<'static, Message> {
+/// A prompt line. A turn that is over shows a caret that folds it (with the message
+/// `fold`), and folded, what the whole of it did in place of its lines.
+fn prompt_view(at: u64, tally: Option<Tally>, folded: bool, fold: Message, ctx: &Ctx) -> Element<'static, Message> {
     let mut left = vec![clock_span(at, ctx)];
     let Some(t) = tally else {
         left.extend(icon(glyph::PROMPT, TXT_PRIMARY));
         left.push(sp(format!("{:<VERB_W$}", "prompt"), TXT_PRIMARY));
         return row_view(left, None, None, ctx);
     };
-    let fold = Message::ActivityLog(Msg::Fold(ctx.pane, turn));
     let caret = if folded { glyph::CARET_RIGHT } else { glyph::CARET_DOWN };
     left.extend(icon(caret, TXT_PRIMARY).map(|s| s.link(fold.clone())));
     left.push(sp(format!("{:<VERB_W$}", "prompt"), TXT_PRIMARY).link(fold.clone()));
@@ -947,7 +977,8 @@ fn prompt_view(turn: u32, at: u64, tally: Option<Tally>, folded: bool, ctx: &Ctx
     row_view(left, Strip::mix(&t), None, ctx)
 }
 
-/// What a turn did: `in 1m12s · 9 calls · 2 files +85 −3`, after `lead`.
+/// What a turn did: `in 1m12s · 9 calls · 2 files +85 −3`, after `lead`, and whether the
+/// user stopped it.
 fn tally_spans(t: &Tally, lead: &str) -> Vec<Piece> {
     let mut parts = Vec::new();
     if let Some(ms) = t.took_ms {
@@ -961,6 +992,10 @@ fn tally_spans(t: &Tally, lead: &str) -> Vec<Piece> {
     if t.files > 0 {
         out.push(sp(format!(" +{}", t.added), DONE));
         out.push(sp(format!(" \u{2212}{}", t.removed), FAILED));
+    }
+    if t.stopped {
+        out.push(sp(" \u{00b7} ", TXT_MUTED));
+        out.push(sp("stopped", AMBER));
     }
     out
 }
@@ -1010,16 +1045,18 @@ fn pending_spans(p: &Pending) -> Vec<Piece> {
     out
 }
 
+/// How long something still going has taken so far, with a spinner beside it.
+fn running_time(took: u64, color: iced::Color, now: u64) -> Vec<Piece> {
+    let frame = SPINNER[((now / SPIN_MS) % SPINNER.len() as u64) as usize];
+    vec![sp(format!("{frame} "), color), sp(format_duration(took), color)]
+}
+
 /// How long a call took, or has taken so far: a spinner beside one still running, a mark
 /// beside one that failed or was stopped.
 fn call_time(c: &Call, now: u64) -> Vec<Piece> {
     let took = format_duration(c.duration(now));
     match c.status {
-        Status::Running => {
-            let color = category_color(c.category);
-            let frame = SPINNER[((now / SPIN_MS) % SPINNER.len() as u64) as usize];
-            vec![sp(format!("{frame} "), color), sp(took, color)]
-        }
+        Status::Running => running_time(c.duration(now), category_color(c.category), now),
         Status::Failed => {
             let mut out = Vec::from(icon(glyph::CROSS, FAILED));
             out.push(sp(took, FAILED));

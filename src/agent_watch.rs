@@ -84,8 +84,9 @@ fn apply_new_lines(dir: &Path, h: &Arc<AgentHandle>) {
 }
 
 pub(crate) fn apply_lines(h: &Arc<AgentHandle>, text: &str) {
-    // A tool call changes nothing on the pane's screen or its lifecycle, so the activity
-    // map would otherwise wait for the next frame something else asks for.
+    // A tool call changes nothing on the pane's screen or its lifecycle, and a prompt is
+    // on screen before its hook is heard, so the activity log would otherwise wait for the
+    // next frame something else asks for.
     let mut redraw = false;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Some((kind, session, event)) = crate::agent_shim::decode_event(line) else {
@@ -109,6 +110,7 @@ pub(crate) fn apply_lines(h: &Arc<AgentHandle>, text: &str) {
                 | AgentEvent::ToolEnded { .. }
                 | AgentEvent::PermissionAsked { .. }
                 | AgentEvent::SubagentStarted { .. }
+                | AgentEvent::PromptTyped
         );
         if matches!(event, AgentEvent::SessionBound { .. }) {
             if let Some(slot) = h.start_slot.get() {
