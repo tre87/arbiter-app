@@ -32,6 +32,11 @@ history belongs to the prior Tauri/Vue web app it replaced.
   Ctrl+Shift+W closes a workspace: it closes a pane, and leaves a workspace's last one.
 - **A very long turn's summary counts every call,** also those that have scrolled out of
   the log's 400 lines.
+- **The logo is a handle for the window.** Dragging the logo or the name beside it moved
+  the window only from right on top of them; now the whole corner around them does, over
+  the titlebar's full height, in the main window and the overview. On Windows a maximized
+  window can be dragged from the very top of the screen, where the resize edge used to
+  take the press.
 
 ## [1.10.0] - 2026-12-17
 

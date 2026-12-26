@@ -949,10 +949,8 @@ enum Message {
     SetOverviewMaximized(bool),
     /// Custom titlebar (decorations off): drag the window. Windows uses window::drag;
     /// macOS suppresses AppKit's drag and moves the window manually (trafficlights).
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     DragWindow,
     /// Same as DragWindow but for the overview popout (its own borderless titlebar).
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     DragOverview,
     #[cfg(target_os = "windows")]
     WinMinimize,
@@ -3224,7 +3222,6 @@ fn update_app(state: &mut State, message: Message) -> Task<Message> {
                 set_ui_scale(s); // crisp titlebar icons rasterise at this scale
             }
         }
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         Message::DragWindow => {
             // macOS: AppKit's drag is suppressed (disable_appkit_drag) and
             // window::drag fires too late to catch the live event, so move the
@@ -6623,6 +6620,30 @@ fn usage_login_prompt_view() -> Element<'static, Message> {
     modal_scrim(modal_panel(panel.into()), Message::CancelUsageLoginPrompt)
 }
 
+/// The logo with the window's name beside it: a handle to move the window by. It takes
+/// the titlebar's whole height and `left` and `right` around itself, so a press a few
+/// pixels off the logo grabs the window too.
+fn titlebar_brand<'a>(
+    logo: iced::widget::image::Handle,
+    name: Element<'a, Message>,
+    left: f32,
+    right: f32,
+    drag: Message,
+) -> Element<'a, Message> {
+    let logo = iced::widget::image(logo)
+        .width(Length::Fixed(LOGO_LOGICAL))
+        .height(Length::Fixed(LOGO_LOGICAL))
+        .filter_method(iced::widget::image::FilterMethod::Linear);
+    let brand = container(row![logo, name].spacing(8).align_y(iced::Center))
+        .center_y(Length::Fill)
+        .padding(iced::Padding { top: 0.0, right, bottom: 0.0, left });
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        mouse_area(brand).on_press(drag).into()
+    } else {
+        brand.into()
+    }
+}
+
 /// The whole titlebar row, laid out for the available width `avail_w` (the window's
 /// width less the titlebar padding): the right-side action buttons always show and
 /// take priority; the usage bars + refresh drop out when the window is too narrow
@@ -6635,17 +6656,7 @@ fn usage_login_prompt_view() -> Element<'static, Message> {
 /// strip gets the rest. 16 tabs once pushed the caption buttons off a 2100 px
 /// window (2026-11-23), when the tabs were a Shrink row.
 fn titlebar_row(state: &State, avail_w: f32) -> Element<'_, Message> {
-    let brand = row![
-        iced::widget::image(state.logo.clone())
-            .width(Length::Fixed(LOGO_LOGICAL))
-            .height(Length::Fixed(LOGO_LOGICAL))
-            .filter_method(iced::widget::image::FilterMethod::Linear),
-        arbiter_wordmark(),
-    ]
-    .spacing(8)
-    .align_y(iced::Center);
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    let brand = mouse_area(brand).on_press(Message::DragWindow);
+    let brand = titlebar_brand(state.logo.clone(), arbiter_wordmark(), TITLEBAR_LEFT_PAD, 6.0, Message::DragWindow);
 
     // Approximate widths of the fixed regions (logical px) to budget the tab band.
     const BRAND_W: f32 = 106.0;
@@ -6713,12 +6724,12 @@ fn titlebar_row(state: &State, avail_w: f32) -> Element<'_, Message> {
     let rest: Element<Message> = horizontal_space().into();
     // Give the tabs clear breathing room from the wordmark — the same kind of gap the
     // brand has (traffic-lights→logo, logo→title), instead of butting up against the
-    // title. 6px row gap + 8px lead ≈ a 14px title→tabs space.
+    // title. The brand's 6px + 8px lead ≈ a 14px title→tabs space.
     let strip = tab_strip::TabStrip::new(tabs, &names, arrow, tab_add_button(), rest, Message::TabsFit)
         .spacing(3.0, 6.0)
         .lead(8.0)
         .gap(gap, AZURE);
-    let mut bar = row![brand, strip].spacing(6).align_y(iced::Center).height(Length::Fill);
+    let mut bar = row![strip].spacing(6).align_y(iced::Center).width(Length::Fill).height(Length::Fill);
 
     if let (true, Some((usage, _))) = (show_usage, usage_el) {
         bar = bar.push(usage);
@@ -6773,7 +6784,7 @@ fn titlebar_row(state: &State, avail_w: f32) -> Element<'_, Message> {
             .spacing(0),
         );
     }
-    bar.into()
+    row![brand, bar].height(Length::Fill).into()
 }
 
 /// A pane's content as the grid holds it: a click anywhere focuses it. No focus border
@@ -6986,7 +6997,7 @@ fn main_view(state: &State) -> Element<'_, Message> {
             ..Default::default()
         });
 
-    // Titlebar: web height (40px), left-padded for the traffic lights. Transparent
+    // Titlebar: web height (40px), the brand left-padded for the traffic lights. Transparent
     // so the app-wide azure glow shows through it. The bar's available width comes
     // from the tracked window size (not a `responsive`/lazy widget — that ran an
     // extra layout pass on every resize event and made the macOS traffic lights
@@ -6995,7 +7006,7 @@ fn main_view(state: &State) -> Element<'_, Message> {
     let titlebar = container(titlebar_row(state, bar_w))
         .width(Length::Fill)
         .height(Length::Fixed(TITLEBAR_H))
-        .padding(iced::Padding { top: 0.0, right: TITLEBAR_RIGHT_PAD, bottom: 0.0, left: TITLEBAR_LEFT_PAD });
+        .padding(iced::Padding { top: 0.0, right: TITLEBAR_RIGHT_PAD, bottom: 0.0, left: 0.0 });
 
     // The file explorer hugs the left edge as a sibling of the grid, so
     // Ctrl+Shift+E (which walks the pane_grid alone) never touches it. The row's
@@ -7039,7 +7050,7 @@ fn main_view(state: &State) -> Element<'_, Message> {
     // to the top layer first and stops if it captures, so an edge press resizes
     // without also triggering the titlebar drag beneath.
     #[cfg(target_os = "windows")]
-    layers.push(resize_overlay());
+    layers.push(resize_overlay(state.main_maximized));
     layers.push(overflow_layer(state));
     // While the explorer's edge is being dragged, one window-wide layer collects
     // the moves and the release: a `mouse_area` only reports while the cursor is
@@ -7292,8 +7303,13 @@ fn toast_window_view(t: &Toast) -> Element<'static, Message> {
 /// beneath in the stack. On press each zone hands the OS a synthetic
 /// `WM_NCLBUTTONDOWN` + `HT*` code (see `winresize`) — the same trick as drag.
 #[cfg(target_os = "windows")]
-fn resize_overlay<'a>() -> Element<'a, Message> {
+fn resize_overlay<'a>(maximized: bool) -> Element<'a, Message> {
     use iced::mouse::Interaction;
+    // Nothing to resize, and the edges are the easiest place to hit: a press at the very
+    // top of the screen is for the titlebar.
+    if maximized {
+        return Space::new(Length::Fill, Length::Fill).into();
+    }
     const T: f32 = 4.0; // edge grab thickness (inside the 6px content border)
     const C: f32 = 16.0; // corner grab length
     // Win32 HT* hit-test codes.
@@ -7392,24 +7408,14 @@ fn overview_git(session: &Session) -> Element<'static, Message> {
 /// logo + "Overview", a drag region, and (Windows) min/max/close caption buttons that
 /// target the overview window. On macOS the native traffic lights sit in the left pad.
 fn overview_titlebar(state: &State) -> Element<'_, Message> {
-    let brand_inner = row![
-        iced::widget::image(state.logo.clone())
-            .width(Length::Fixed(LOGO_LOGICAL))
-            .height(Length::Fixed(LOGO_LOGICAL))
-            .filter_method(iced::widget::image::FilterMethod::Linear),
-        text("Overview").size(15).font(ui_semibold()).color(TXT_PRIMARY),
-    ]
-    .spacing(8)
-    .align_y(iced::Center);
-
     // Windows has caption buttons on the right, so a centred title collides with them —
-    // LEFT-align it there (brand, draggable fill, caption buttons flush right). macOS
-    // has no right-side caption (traffic lights are on the left), so CENTER the brand
-    // over the full width. The brand + the empty area both drag the window.
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    let brand: Element<Message> = mouse_area(brand_inner).on_press(Message::DragOverview).into();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let brand: Element<Message> = brand_inner.into();
+    // LEFT-align it there (brand, draggable fill, caption buttons flush right), at the
+    // main titlebar's indent. macOS has no right-side caption (traffic lights are on the
+    // left), so CENTER the brand over the full width. The brand + the empty area both
+    // drag the window.
+    let left = if cfg!(target_os = "windows") { TITLEBAR_LEFT_PAD } else { 0.0 };
+    let name = text("Overview").size(15).font(ui_semibold()).color(TXT_PRIMARY);
+    let brand = titlebar_brand(state.logo.clone(), name.into(), left, 0.0, Message::DragOverview);
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let drag: Element<Message> =
@@ -7620,13 +7626,12 @@ fn overview_view(state: &State) -> Element<'_, Message> {
 
     // Same chrome as the main window: a transparent titlebar over the app-wide azure
     // glow (so the gradient sits behind the logo + Overview and fades downward).
-    // Left inset: on Windows the brand is left-aligned, so use the main window's
-    // TITLEBAR_LEFT_PAD (8) so it starts at the same indent as the main titlebar. macOS
+    // Left inset: on Windows the brand is left-aligned and brings its own. macOS
     // centres the brand, so a small 6px symmetric pad is enough (the centred brand
     // clears the traffic lights on its own; the 88px main-window inset would push the
     // centre off).
     #[cfg(target_os = "windows")]
-    let ov_left = TITLEBAR_LEFT_PAD;
+    let ov_left = 0.0;
     #[cfg(not(target_os = "windows"))]
     let ov_left = 6.0;
     let titlebar = container(overview_titlebar(state))
@@ -7649,7 +7654,7 @@ fn overview_view(state: &State) -> Element<'_, Message> {
     // Windows: borderless → overlay the same synthetic resize hit-zones as the main
     // window so the overview stays resizable.
     #[cfg(target_os = "windows")]
-    let base: Element<Message> = iced::widget::stack([chrome.into(), resize_overlay()]).into();
+    let base: Element<Message> = iced::widget::stack([chrome.into(), resize_overlay(state.overview_maximized)]).into();
     #[cfg(not(target_os = "windows"))]
     let base: Element<Message> = chrome.into();
     base
