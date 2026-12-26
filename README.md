@@ -99,16 +99,26 @@ Font size, scrollback length, background colour and bold style for the terminals
 | `Ctrl+Tab` | Next workspace |
 | `Ctrl+Shift+Tab` | Previous workspace |
 | `Ctrl+1` to `Ctrl+9` | Switch to workspace 1 to 9 |
-| `Ctrl+Shift+W` | Close pane or workspace |
 | `Ctrl+Shift+R` | Split right |
 | `Ctrl+Shift+D` | Split down |
-| `Ctrl+Shift+Arrow` | Navigate panes |
+| `Ctrl+Shift+Arrow` | Move between panes |
 | `Alt+Shift+Arrow` | Resize panes |
-| `Ctrl+Shift+E` | Equalize pane sizes |
-| `Ctrl+F` | Find in terminal |
-| `Ctrl+Shift+O` | Workspace overview |
-| `Ctrl+Shift+S` | Attach screenshot |
+| `Ctrl+Shift+E` | Make all panes the same size |
+| `Ctrl+Shift+W` | Close the pane |
+| `Ctrl+C`, `Ctrl+V` | Copy the selection, paste (`Cmd` on macOS) |
+| `Ctrl+F` | Find in terminal (`Cmd` on macOS) |
+| `Ctrl+Shift+S` | Attach a screenshot |
 | `Ctrl+Shift+A` | Attach files |
+| `Ctrl+Shift+O` | Workspace overview |
+| `Ctrl+Shift+F` | File explorer |
+| `Ctrl+Shift+G` | Claude's activity log |
+| `Ctrl+Shift+M` | Wake a machine (Wake on LAN) |
+| `Ctrl+Shift+P` | Show a test notification |
+| `Ctrl+Shift+H` | Bring all windows back to the main display |
+| `Shift+Right-click` | Arbiter's menu in a terminal running Claude |
+
+The button with the four arrows in the titlebar lists all of them, with the mouse actions
+and the editor's keys.
 
 ## Built with
 

@@ -53,6 +53,8 @@ mod banner_preview;
 mod pane_banner;
 /// Sizes the panes of workspaces not on screen, once, after the first frame.
 mod presize;
+/// The dialog that lists the keys and mouse actions.
+mod shortcuts;
 /// The titlebar's workspace tabs: those that fit, then the arrow for the rest.
 mod tab_strip;
 /// Web access in the UI (see docs/WEB-SHARE.md); a do-nothing stand-in without the feature.
@@ -3721,7 +3723,7 @@ fn modal_overlay(state: &State) -> Option<Element<'_, Message>> {
         return Some(rename_confirm_view(rc));
     }
     if state.shortcuts_open {
-        return Some(shortcuts_dialog_view());
+        return Some(shortcuts::view(state.main_size, state.settings.show_file_explorer));
     }
     if state.settings_open {
         return Some(settings_dialog_view(state));
@@ -4694,109 +4696,6 @@ fn settings_vdivider() -> Element<'static, Message> {
             ..Default::default()
         })
         .into()
-}
-
-// ── Keyboard-shortcuts cheat sheet (web ShortcutsDialog.vue) ───────────────────
-
-/// One `<kbd>` chip (web `kbd` styling): a small bordered key cap.
-fn kbd_chip(label: &str) -> Element<'static, Message> {
-    container(text(label.to_string()).size(11).color(TXT_PRIMARY))
-        .padding([2, 6])
-        .style(|_t: &iced::Theme| container::Style {
-            background: Some(iced::Background::Color(iced::Color::from_rgb8(0x1c, 0x1c, 0x1c))),
-            border: iced::Border {
-                color: iced::Color::from_rgb8(0x2c, 0x2c, 0x2c),
-                width: 1.0,
-                radius: 4.0.into(),
-            },
-            ..Default::default()
-        })
-        .into()
-}
-
-/// A "Ctrl + Shift + T" combo rendered as separate key chips.
-fn kbd_combo(keys: &str) -> Element<'static, Message> {
-    let mut r = row![].spacing(4).align_y(iced::Center);
-    for tok in keys.split(" + ") {
-        r = r.push(kbd_chip(tok));
-    }
-    r.into()
-}
-
-/// The keyboard-shortcuts cheat sheet — a centred card listing every binding
-/// (Ctrl on all platforms, like the web).
-fn shortcuts_dialog_view() -> Element<'static, Message> {
-    const ROWS: [(&str, &str); 19] = [
-        ("New workspace", "Ctrl + Shift + T"),
-        ("Next workspace", "Ctrl + Tab"),
-        ("Previous workspace", "Ctrl + Shift + Tab"),
-        ("Switch to workspace 1–9", "Ctrl + 1…9"),
-        ("Close pane / workspace", "Ctrl + Shift + W"),
-        ("Split right", "Ctrl + Shift + R"),
-        ("Split down", "Ctrl + Shift + D"),
-        ("Navigate panes", "Ctrl + Shift + Arrow"),
-        ("Resize panes", "Alt + Shift + Arrow"),
-        ("Equalize pane sizes", "Ctrl + Shift + E"),
-        ("Find in terminal", "Ctrl + F"),
-        ("Workspace overview", "Ctrl + Shift + O"),
-        ("Attach screenshot", "Ctrl + Shift + S"),
-        ("Attach files", "Ctrl + Shift + A"),
-        ("Wake a machine (Wake on LAN)", "Ctrl + Shift + M"),
-        ("Show a test notification", "Ctrl + Shift + P"),
-        ("Toggle the file explorer", "Ctrl + Shift + F"),
-        ("Open the agent's activity log on the right", "Ctrl + Shift + G"),
-        ("Bring all windows to the main display", "Ctrl + Shift + H"),
-    ];
-    let mut list = column![].spacing(0);
-    for (i, (action, keys)) in ROWS.iter().enumerate() {
-        list = list.push(
-            container(
-                row![text(*action).size(13).color(TXT_SECONDARY), horizontal_space(), kbd_combo(keys)]
-                    .align_y(iced::Center),
-            )
-            .padding([8, 2]),
-        );
-        if i + 1 < ROWS.len() {
-            list = list.push(settings_hdivider());
-        }
-    }
-    let body = column![
-        text("Keyboard Shortcuts").size(15).font(ui_semibold()).color(TXT_PRIMARY),
-        Space::with_height(Length::Fixed(6.0)),
-        list,
-    ]
-    .padding(20);
-    let card = container(column![
-        scrollable(body)
-            .height(Length::Fill)
-            .direction(scrollable::Direction::Vertical(thin_scrollbar()))
-            .style(thin_scrollbar_style),
-        settings_hdivider(),
-        container(row![horizontal_space(), settings_btn("Close", Message::CloseShortcuts, BtnKind::Secondary)])
-            .padding([12, 16]),
-    ])
-    .width(Length::Fill)
-    .max_width(440.0)
-    .height(Length::Fill)
-    .max_height(560.0)
-    .style(|_t: &iced::Theme| container::Style {
-        background: Some(iced::Background::Color(iced::Color::from_rgb8(0x25, 0x25, 0x25))),
-        border: iced::Border {
-            color: iced::Color::from_rgb8(0x2c, 0x2c, 0x2c),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    });
-    let card = mouse_area(card).on_press(Message::Noop);
-    mouse_area(
-        container(card).center(Length::Fill).padding(24).style(|_t: &iced::Theme| container::Style {
-            background: Some(iced::Background::Color(iced::Color::from_rgba8(0x00, 0x00, 0x00, 0.5))),
-            ..Default::default()
-        }),
-    )
-    .on_press(Message::CloseShortcuts)
-    .into()
 }
 
 // ── Titlebar pieces (web parity: WorkspaceTabs.vue + StatsBar.vue + btn-icon) ──

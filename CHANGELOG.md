@@ -24,6 +24,12 @@ history belongs to the prior Tauri/Vue web app it replaced.
   while Claude works, or a sub-agent reporting back, clears nothing.
 - **The activity log's menu lists only terminals it can follow:** those in the same
   workspace with Claude running. It used to list every terminal in every workspace.
+- **The shortcuts dialog lists everything, keys and mouse.** It is grouped by workspaces,
+  panes, windows and tools, terminal, files, Claude and mouse, in two or three columns by
+  the window's width, with the key that matters in a cap and the modifiers toned down. New
+  in it are copy, paste and find, selecting text, links, the menus, dropping files, the
+  editor's keys, and what Shift does in a terminal where Claude has the mouse. It no longer says
+  Ctrl+Shift+W closes a workspace: it closes a pane, and leaves a workspace's last one.
 - **A very long turn's summary counts every call,** also those that have scrolled out of
   the log's 400 lines.
 

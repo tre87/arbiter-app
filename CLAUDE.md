@@ -84,6 +84,12 @@ the repo root. The user-facing binary is `arbiter` (source: `src/bin/iced_shell.
   monitor it was on, which Microsoft warns can loop; a user dragging between 150% and
   100% monitors saw it zoom and bounce back. `cargo test --lib winit_fork` fails if an
   upgrade loses it.
+- **A new key or mouse action goes in the shortcuts dialog** (`src/bin/shortcuts.rs`) and
+  the README's table. A test fails for a Ctrl+Shift key `handle_key` takes that the dialog
+  does not list, or the other way round; everything else is up to you.
+- **Use opaque colours for faint lines and fills on dark.** The GPU renderer blends in
+  linear light: a 5% white border on `#1c1c1c` is drawn mid grey. iced's software renderer
+  does not, so a preview made with it hides this.
 - **Verify UI changes with a debug build**, not just `--release`. iced states several
   layout contracts as `debug_assert!`, which release compiles out: a release build runs
   a mis-specified layout silently where `cargo run` panics at once. A panic goes to
