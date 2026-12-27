@@ -13,7 +13,8 @@ the images sit well on GitHub's light and dark pages.
 
 | File | What it shows | Window (logical) | How |
 | --- | --- | --- | --- |
-| `screenshot.png` | Claude on Opus with three Fable sub-agents, banner on, activity log below; frontend, backend and the `arbiter` panel on the right; six workspaces | 1600x1000 | Whole window, radius 22 |
+| `live.webp` | The top picture: a recorded run, from the prompt being typed to the log's `done` line. No agent banner in it: that has its own section | 1600x1000 | 201 frames, 28 s, 1600 wide, 5.2 MB, radius 11 |
+| `screenshot.png` | A still of the same run: Claude on Opus with three Fable sub-agents, activity log below; frontend, backend and the `arbiter` panel on the right; six workspaces. Shown instead of the recording to readers whose system asks for less motion | 1600x1000 | Whole window, radius 22 |
 | `overview.png` | Overview window with one amber session waiting for an answer | 380x640 | Whole window, radius 22 |
 | `notification.png` | "Claude needs your input", "Tests · api tests" | 320x60 | Whole card, radius 18 |
 | `activity-log.png` | One whole turn, from its prompt line to the status line | 1200x3600 | Cropped from the left pane, radius 18 |
@@ -68,28 +69,41 @@ the person at the computer can keep working.
 3. Start the build with `start.sh`. It clears what the shell around it leaves in the
    environment, or the panel says `Shell bash` and Claude thinks it runs inside Claude.
 4. Send `cls` to every pane, then the usage line, then start the programs:
-   `dotnet watch`, `npm run dev`, `arbiter`, `claude --model opus` in Claude and Writer,
-   `claude --model fable` in Tests.
-5. Send the prompts below, each as text first and Enter (`\r`) about 0.7 s later.
-6. Save the main window every 4 seconds while Claude works and pick afterwards. Call
-   `/api/orders` in the same loop, so the backend's log moves. Send the usage line again
-   before each shot: the reset times count down.
+   `dotnet watch`, `npm run dev`, `claude --model opus --effort medium` in Claude and
+   `claude --model fable` in Tests and Writer. The effort holds for that session only, and
+   medium keeps the run short: under two minutes, against eight at xhigh.
+5. Send the prompt for Tests below, as text first and Enter (`\r`) about 0.7 s later, and
+   wait for its question, so that its tab is amber.
+6. Record the main window (see "The recording") and take a few stills at full size while the
+   three sub-agents run.
 7. Take the overview, the card and the finished log. Then `quit`, and start again with a
    small layout without agents for the explorer and the split panes.
 8. Check that ports 5173 and 5080 are free and that only the user's own Arbiter runs.
 
-**The prompts.** They run real Claude sessions on the user's plan. The main one took about
-eight minutes, and the best frame came half a minute after the sub-agents had started.
+**The recording.** Start a loop that asks for a half-size frame (`"half":true`) every 250 ms,
+each named by its time since the start. In the same loop call the API on port 5080 every few
+seconds, so the backend's log moves (not through Vite, which prints an error while the backend
+restarts), and send the usage line now and then, since the reset times count down. Then run
+`arbiter` in Terminal and type the prompt three letters every 75 ms, and press Enter.
+
+The frames become one animated WebP with Pillow (`save_all`, quality 70, `method=4`,
+`allow_mixed=True`), at most ten frames a second, equal frames joined to one longer frame.
+Speeds: the typing 2.2 times, the start and the sub-agents 4 times, the rest 7 times, and the
+last frame held for 3 seconds. GitHub does not play video files from a repository in a README,
+and a GIF would be larger and has 256 colours.
+
+**The prompts.** They run real Claude sessions on the user's plan. The best still came ten
+seconds after the sub-agents had started.
 
 - Tests: "I want tests for the frontend. Use your question tool to ask me which setup I
   prefer, with three options, and wait for my answer before you do anything." This gives the
   amber state. Asking for a file did not: Claude wrote it without a permission prompt.
 - Writer: "Write docs/orders.md: one short page on the orders API, from api/Program.cs. Only
   that file."
-- Claude: "Add search to the orders dashboard. Read src and api first, then start three
-  sub-agents in parallel, all on Fable: one adds text and status filters to GET /api/orders,
-  one writes a SearchBar.vue component, one gives OrderTable.vue loading and empty states.
-  Then wire it up in App.vue and type check. No browser checks and do not commit."
+- Claude: "Add search to the orders dashboard with three Fable sub-agents in parallel: text and
+  status filters in the API, a SearchBar.vue, and loading and empty states in OrderTable.vue.
+  Then wire it up in App.vue and type check. Keep it small. No browser checks, no commits."
+  Without the part about browsers a sub-agent started a test page of its own.
 
 **The second layout.** Three workspaces: `dev-webapp` with one Backend pane (`dotnet run`),
 `review` with Changes on the left (54%) and Tests over Orders on the right, and `docs`. Turn
@@ -108,7 +122,7 @@ Invoke-RestMethod "http://localhost:5080/api/orders?status=Shipped" | Format-Tab
 | `{"do":"type","pane":"Claude","text":"cls\r"}` | Types into the pane with that name |
 | `{"do":"tab","n":2}` | Goes to a workspace, counted from 1 |
 | `{"do":"usage","line":{...}}` | Sets the usage bars |
-| `{"do":"shot","path":"C:/x/main.png"}` | Saves the main window; `"win":"overview"` or `"toast"` for the others |
+| `{"do":"shot","path":"C:/x/main.png"}` | Saves the main window; `"win":"overview"` or `"toast"` for the others, `"half":true` for half the size |
 | `{"do":"overview"}` | Opens or closes the overview |
 | `{"do":"notify","title":"...","body":"..."}` | Raises a card |
 | `{"do":"explorer_toggle"}`, `{"do":"open","path":"..."}` | Shows the explorer, opens a file in the editor |
@@ -137,8 +151,6 @@ flying. It also writes six stills (`mood-*`): night, rain, snow, waiting and don
 - The editor came out empty: iced drops the text editor's text from the last frame once a
   message has rebuilt the interface. The change in `iced_winit` draws a new frame first.
 - Pillow through `uv run --with pillow` was enough for all image work; nothing was installed.
-- A sub-agent began to check its work in a browser and had to be told to stop halfway. "No
-  browser checks" was added to the prompt above afterwards, so it is not tried yet.
 
 ## Writing the README
 
@@ -237,7 +249,7 @@ const state = {
   settings: {
     show_fable_usage: true, hide_sonnet_usage: true, scrollback: 5000, font_size: 12, background: '#0a0a0c',
     notifications: false, notification_sound: false, confirm_on_quit: false, show_file_explorer: true,
-    show_agent_banner: true, banner_hide_idle: true, debug_log: false, overview_claude_only: false,
+    show_agent_banner: false, banner_hide_idle: true, debug_log: false, overview_claude_only: false,
   },
   workspaces: [
     ws('dev-webapp', split(true, 0.585,
@@ -520,10 +532,30 @@ fn find(state: &State, name: &str) -> Option<(usize, pane_grid::Pane)> {
     })
 }
 
-fn save(id: iced::window::Id, path: String) -> Task<Message> {
-    iced::window::screenshot(id).map(move |s| {
+// Each 2x2 block averaged: the recording's frames, a quarter of the bytes to encode.
+fn halved(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let (hw, hh) = (w / 2, h / 2);
+    let mut out = Vec::with_capacity(hw * hh * 4);
+    for y in 0..hh {
+        for x in 0..hw {
+            let at = (y * 2 * w + x * 2) * 4;
+            for c in 0..4 {
+                let sum = [at, at + 4, at + w * 4, at + w * 4 + 4].iter().map(|i| rgba[i + c] as u32).sum::<u32>();
+                out.push(((sum + 2) / 4) as u8);
+            }
+        }
+    }
+    out
+}
+
+fn save(id: iced::window::Id, path: String, half: bool) -> Task<Message> {
+    iced::window::screenshot(id).map(move |mut s| {
         let mut rgba = s.bytes.to_vec();
         rgba.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+        if half {
+            rgba = halved(&rgba, s.size.width as usize, s.size.height as usize);
+            s.size = iced::Size::new(s.size.width / 2, s.size.height / 2);
+        }
         let done = tiny_skia::IntSize::from_wh(s.size.width, s.size.height)
             .and_then(|size| tiny_skia::Pixmap::from_vec(rgba, size))
             .map(|p| p.save_png(&path).is_ok());
@@ -626,7 +658,7 @@ pub fn handle(state: &mut State, line: String) -> Task<Message> {
                 _ => Some(state.main_window),
             };
             match id {
-                Some(id) => return save(id, s("path")),
+                Some(id) => return save(id, s("path"), v["half"].as_bool().unwrap_or_default()),
                 None => log("no such window"),
             }
         }

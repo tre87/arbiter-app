@@ -17,9 +17,12 @@ Native, GPU accelerated, for Windows and macOS.
 </div>
 
 <p align="center">
-  <img src=".github/screenshots/screenshot.png" alt="Arbiter running Claude Code with three sub-agents, its activity log below, and a Vite frontend, a .NET backend and a shell in split panes on the right" width="100%" />
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset=".github/screenshots/screenshot.png" />
+    <img src=".github/screenshots/live.webp" alt="Recording of Arbiter: Claude Code takes a prompt and starts three sub-agents while its activity log fills below, with a Vite frontend, a .NET backend and a shell in split panes on the right" width="100%" />
+  </picture>
   <br />
-  <em>One workspace of six: Claude Code on Opus with three Fable sub-agents, its activity log underneath,<br />and the frontend, the backend and a shell beside it.</em>
+  <em>A real run, sped up: Claude Code on Opus gives the work to three Fable sub-agents, with its activity log<br />underneath and the frontend, the backend and a shell beside it.</em>
 </p>
 
 ## What is Arbiter?
