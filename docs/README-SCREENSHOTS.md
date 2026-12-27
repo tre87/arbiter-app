@@ -13,7 +13,7 @@ the images sit well on GitHub's light and dark pages.
 
 | File | What it shows | Window (logical) | How |
 | --- | --- | --- | --- |
-| `live.webp` | The top picture: a recorded run, from the prompt being typed to the log's `done` line. No agent banner in it: that has its own section | 1600x1000 | 201 frames, 28 s, 1600 wide, 5.2 MB, radius 11 |
+| `live.webp` | The top picture: a recorded run, from the prompt being typed to the log's `done` line. No agent banner in it: that has its own section | 1600x1000 | `make_live.py`, 528 frames, 28 s, 1600 wide, 3.3 MB, radius 11 |
 | `screenshot.png` | A still of the same run: Claude on Opus with three Fable sub-agents, activity log below; frontend, backend and the `arbiter` panel on the right; six workspaces. Shown instead of the recording to readers whose system asks for less motion | 1600x1000 | Whole window, radius 22 |
 | `overview.png` | Overview window with one amber session waiting for an answer | 380x640 | Whole window, radius 22 |
 | `notification.png` | "Claude needs your input", "Tests · api tests" | 320x60 | Whole card, radius 18 |
@@ -86,10 +86,17 @@ seconds, so the backend's log moves (not through Vite, which prints an error whi
 restarts), and send the usage line now and then, since the reset times count down. Then run
 `arbiter` in Terminal and type the prompt three letters every 75 ms, and press Enter.
 
-The frames become one animated WebP with Pillow (`save_all`, quality 70, `method=4`,
-`allow_mixed=True`), at most ten frames a second, equal frames joined to one longer frame.
-Speeds: the typing 2.2 times, the start and the sub-agents 4 times, the rest 7 times, and the
-last frame held for 3 seconds. GitHub does not play video files from a repository in a README,
+`make_live.py` turns the frames into one animated WebP, called with quality 85 and
+`0:11:2.2 11:50:4 50:121:7 121:121:3`: the typing 2.2 times as fast, the start and the
+sub-agents 4 times, the rest 7 times, and the last frame held for 3 seconds. The times are from
+that recording; read new ones off the new frames.
+
+The blue working bar must not be sped up with the rest: it is meant to be calm, and raced. The
+script draws it again over every frame at the app's own pace, 25 positions a second. Its place in
+the frame (`BAR`) belongs to this layout, and its look follows `working_bar` in
+`iced_shell.rs`, so check both when either has changed.
+
+GitHub does not play video files from a repository in a README,
 and a GIF would be larger and has 256 colours.
 
 **The prompts.** They run real Claude sessions on the user's plan. The best still came ten
@@ -223,6 +230,142 @@ PATH=$(printf %s "$PATH" | tr ':' '\n' | grep -v 'agent-shim' | awk '!s[$0]++' |
 export PATH ARBITER_SHOT=1 ARBITER_DATA_DIR="$2"
 rm -f "$2/shot.in" "$2/shot.out"
 cd "$3" && exec "$1"
+```
+
+### `make_live.py`: the top picture
+
+Run it with `uv run --no-project --with pillow python make_live.py ...`.
+
+```python
+"""Makes the README's animated picture from recorded frames.
+
+Usage: make_live.py <frames dir> <out.webp> <quality> <from:to:speed>... (seconds of the recording)
+Each part is played at its own speed; a:a:s holds the frame at a for s seconds. The working bar is
+drawn again at the app's own pace, or it would race along with the rest.
+"""
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from PIL import Image, ImageChops, ImageDraw
+
+STEP = 100  # ms between recorded frames of the result, at least
+BAR_STEP = 40  # ms between positions of the working bar
+
+# The bar in a 1600 wide frame: the left pane's columns and the strip's three rows.
+BAR = (6, 75, 934, 78)
+# From working_bar in src/bin/iced_shell.rs.
+GLOW_HALF, SPEED, GLOW, TRACK = 130.0, 450.0, (0x33, 0x99, 0xFF), (0x12, 0x12, 0x12)
+PERIOD = 2000 * (BAR[2] - BAR[0]) / SPEED
+
+
+def to_linear(c):
+    c /= 255
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def to_srgb(c):
+    return round(255 * (c * 12.92 if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055))
+
+
+# The renderer blends in linear light.
+RAMP = [tuple(to_srgb(to_linear(t) + (to_linear(g) - to_linear(t)) * a / 512) for g, t in zip(GLOW, TRACK)) for a in range(513)]
+
+
+def glow_at(x, peak, width):
+    """The glow's alpha: the app's gradient stops, and iced's smoothstep from one to the next."""
+    stops = sorted({0.0, float(width), peak, max(0.0, peak - GLOW_HALF), min(float(width), peak + GLOW_HALF)})
+    left = max(s for s in stops[:-1] if s <= x)
+    right = stops[stops.index(left) + 1]
+    a, b = (max(0.0, 1 - abs(s - peak) / GLOW_HALF) for s in (left, right))
+    t = (x - left) / (right - left)
+    return a + (b - a) * t * t * (3 - 2 * t)
+
+
+def bar_at(peak):
+    """The strip with the glow's middle `peak` pixels from the left."""
+    w, h = BAR[2] - BAR[0], BAR[3] - BAR[1]
+    row = [RAMP[round(512 * glow_at(x + 0.5, peak, w))] for x in range(w)]
+    strip = Image.new("RGB", (w, h))
+    strip.putdata(row * h)
+    return strip
+
+
+def bar_after(ms):
+    t = ms % PERIOD / PERIOD
+    return bar_at((BAR[2] - BAR[0]) * (t * 2 if t < 0.5 else 2 - t * 2))
+
+
+def has_bar(im):
+    """The strip's darkest colour is the bar's track; without the bar it is the darker terminal."""
+    return all(abs(low - t) <= 3 for (low, _), t in zip(im.crop(BAR).getextrema(), TRACK))
+
+
+def recorded(folder):
+    return sorted((int(re.search(r"f-(\d+)", p.stem).group(1)) / 1000, p) for p in Path(folder).glob("f-*.png"))
+
+
+def main(src, out, quality, *parts):
+    shots = recorded(src)
+    picks = []  # (path, ms on screen)
+    for part in parts:
+        a, b, speed = map(float, part.split(":"))
+        if a == b:
+            picks.append((min(shots, key=lambda s: abs(s[0] - a))[1], int(speed * 1000)))
+            continue
+        inside = [s for s in shots if a <= s[0] < b]
+        due = 0.0
+        for i, (t, p) in enumerate(inside):
+            end = inside[i + 1][0] if i + 1 < len(inside) else b
+            due += (end - t) * 1000 / speed
+            if due >= STEP:
+                picks.append((p, round(due)))
+                due = 0.0
+
+    with ThreadPoolExecutor(8) as pool:
+        images = list(pool.map(lambda pick: Image.open(pick[0]).convert("RGB"), picks))
+
+    k, size = 4, images[0].size
+    mask = Image.new("L", (size[0] * k, size[1] * k), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, size[0] * k - 1, size[1] * k - 1), 11 * k, fill=255)
+    mask = mask.resize(size, Image.LANCZOS)
+
+    frames, times, last, worked, bars = [], [], None, 0, []
+
+    def add(im, ms):
+        nonlocal last
+        if last is not None and ImageChops.difference(im, last).getbbox() is None:
+            times[-1] += ms
+            return
+        last = im
+        rgba = im.convert("RGBA")
+        rgba.putalpha(mask)
+        frames.append(rgba)
+        times.append(ms)
+
+    for im, (_, ms) in zip(images, picks):
+        bars.append(has_bar(im))
+        if not bars[-1]:
+            add(im, ms)
+            continue
+        n = max(1, round(ms / BAR_STEP))
+        for i in range(n):
+            part = ms * (i + 1) // n - ms * i // n
+            moved = im.copy()
+            moved.paste(bar_after(worked), BAR[:2])
+            add(moved, part)
+            worked += part
+
+    # kmax=0: no key frames, or every fifth frame would be a whole picture again.
+    frames[0].save(out, save_all=True, append_images=frames[1:], duration=times, loop=0, quality=int(quality),
+                   method=4, minimize_size=False, allow_mixed=True, kmin=0, kmax=0)
+    edges = [round(sum(ms for _, ms in picks[:i]) / 1000, 1) for i in range(1, len(bars)) if bars[i] != bars[i - 1]]
+    print(len(frames), "frames", sum(times) / 1000, "s", Path(out).stat().st_size // 1024, "KB", size, "bar on and off at", edges)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])
 ```
 
 ### `make-session.mjs`: the main shot's layout
