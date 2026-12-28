@@ -243,12 +243,16 @@ second of idle comes back for that case.
   working all day (fast tick on, "finished" never raised). So a Claude waiting on a
   background command reads as idle between turns. See "A background shell is not
   work" in `CLAUDE.md`.
-- **The one hour cap stays** (`SUBAGENT_MAX_MS`). It was going to be shortened. It
-  should not be: the set is only corrected at a turn end, and a Claude paused on one
-  long sub-agent has no turn end until it reports, so a shorter cap would show a
-  real 20 minute sub-agent as idle. A lost stop report is already put right by the
-  wake-up turn's Stop or by `idle_prompt`, so the cap only matters for a sub-agent
-  that dies without Claude being told, which is rare.
+- **A sub-agent is given up on after an hour of silence, not of age**
+  (`SUBAGENT_SILENT_MS`). The hour first ran from its start. Then one job had eight
+  sub-agents working for over 90 minutes inside a single turn (2026-12-28): with no
+  turn end to name them again, their robots left while they worked. Now each tool
+  call it makes, and each Stop that names it, starts the hour again. The
+  longest any of those eight went without a call was three minutes, but one call can
+  be a long build, so the hour stays. A call never adds a sub-agent to the set: the
+  tool hook is async and can be heard after the stop. A lost stop report is already
+  put right by the wake-up turn's Stop or by `idle_prompt`, so the limit only matters
+  for a sub-agent that dies without Claude being told, which is rare.
 - **Continuing a conversation used to flash working.** Not the banner's doing, but
   found through it: a continued Claude paints its transcript in chunks whose old
   spinner rows differ, which paired like a spinner animating. `START_QUIET_MS` (3 s

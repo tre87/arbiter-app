@@ -7,6 +7,12 @@ history belongs to the prior Tauri/Vue web app it replaced.
 
 ## [Unreleased]
 
+### Fixed
+- **Sub-agents that work for more than an hour keep their robots.** Arbiter gave up on a
+  sub-agent an hour after it started, so on a long job the helper robots left the banner
+  while their sub-agents were still working. The hour now counts from the last time the
+  sub-agent did something.
+
 ## [1.11.0] - 2026-12-26
 
 ### Added

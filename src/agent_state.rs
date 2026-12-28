@@ -125,8 +125,9 @@ pub struct AgentHandle {
     report_owed_ms: AtomicU64,
     /// Working is held until then: a turn ended with a report still owed.
     wake_hold_until_ms: AtomicU64,
-    /// Sub-agents reported started and not yet stopped, each with when it started. By
-    /// id rather than a count, so a stop whose start was missed changes nothing.
+    /// Sub-agents reported started and not yet stopped, each with when it was last heard
+    /// from: its start, a tool call, or the agent naming it as running. By id rather than
+    /// a count, so a stop whose start was missed changes nothing.
     subagents: Mutex<Vec<(String, u64)>>,
     /// Spinner detection is ignored until this time: set briefly on app-initiated
     /// repaints (window/PTY resize) whose rapid redraws would otherwise look animated.
@@ -267,9 +268,10 @@ const START_QUIET_MS: u64 = 3000;
 /// a second (measured); if none comes in this long, the turn was the finish after all
 /// and is counted then.
 const WAKE_WAIT_MS: u64 = 1500;
-/// A sub-agent whose stop has not come after this long is taken to be gone. An hour:
-/// well past any real one, and it bounds how long a lost stop report can show.
-const SUBAGENT_MAX_MS: u64 = 3_600_000;
+/// A sub-agent not heard from for this long is taken to be gone. An hour: a working one
+/// makes a tool call every few minutes, a single call can be a long build, and it bounds
+/// how long a lost stop report can show.
+const SUBAGENT_SILENT_MS: u64 = 3_600_000;
 /// How long after a Stop hook the background-work check is made (see `count_stop`).
 /// The hook and the waiting row are written together; this covers the reader drawing it.
 const STOP_CONFIRM_MS: u64 = 250;
@@ -635,6 +637,13 @@ impl AgentHandle {
         self.note_activity_event(event);
         match event {
             AgentEvent::SessionBound { .. } => {}
+            // A sub-agent's call shows it is alive. Only for one still counted: the hook is
+            // async, so a call can be heard after its sub-agent's stop.
+            AgentEvent::ToolStarted { sub: Some(id), .. } => {
+                if let Some((_, heard)) = self.subagents.lock().unwrap().iter_mut().find(|(s, _)| s == id) {
+                    *heard = now_ms();
+                }
+            }
             // The activity log's alone: a call says nothing the lifecycle does not
             // already read from the screen and the turn's hooks.
             AgentEvent::ToolStarted { .. } | AgentEvent::ToolEnded { .. } | AgentEvent::PermissionAsked { .. } => {}
@@ -693,12 +702,7 @@ impl AgentHandle {
             }
             AgentEvent::BackgroundAgents { ids } => {
                 let now = now_ms();
-                let mut subs = self.subagents.lock().unwrap();
-                let known = std::mem::take(&mut *subs);
-                *subs = ids
-                    .iter()
-                    .map(|id| (id.clone(), known.iter().find(|(s, _)| s == id).map_or(now, |(_, at)| *at)))
-                    .collect();
+                *self.subagents.lock().unwrap() = ids.iter().map(|id| (id.clone(), now)).collect();
                 // Named at a turn's end: these are running in the background.
                 *self.outlived_a_turn.lock().unwrap() = ids.clone();
             }
@@ -730,11 +734,11 @@ impl AgentHandle {
     }
 
     /// Sub-agents running now. One whose stop never arrived (the agent was killed, a
-    /// hook was lost) is given up on after `SUBAGENT_MAX_MS`.
+    /// hook was lost) is given up on after `SUBAGENT_SILENT_MS` without a word from it.
     fn subagent_count(&self) -> u32 {
         let now = now_ms();
         let mut subs = self.subagents.lock().unwrap();
-        subs.retain(|(_, started)| now.saturating_sub(*started) < SUBAGENT_MAX_MS);
+        subs.retain(|(_, heard)| now.saturating_sub(*heard) < SUBAGENT_SILENT_MS);
         subs.len() as u32
     }
 
@@ -1449,6 +1453,42 @@ mod tests {
         ev(started("d"));
         h.end_session();
         assert_eq!(h.snapshot().subagents, 0);
+    }
+
+    // Seen 2026-12-28: eight sub-agents 90 to 100 minutes into their work, with no turn
+    // end since they started and a tool call every few minutes, were all given up on.
+    #[test]
+    fn a_subagent_is_given_up_on_for_its_silence_not_its_age() {
+        let h = handle();
+        let ev = |e: AgentEvent| h.apply(AgentKind::Claude, Some("s1"), &e);
+        let call = |sub: &str| AgentEvent::ToolStarted {
+            id: format!("toolu_{sub}"),
+            call: crate::activity::classify("Read", &serde_json::json!({ "file_path": "src/a.rs" })),
+            sub: Some(sub.into()),
+        };
+        let almost_an_hour_passes = || {
+            for (_, at) in h.subagents.lock().unwrap().iter_mut() {
+                *at -= super::SUBAGENT_SILENT_MS - 200;
+            }
+        };
+        for id in ["a", "b", "c"] {
+            ev(AgentEvent::SubagentStarted { id: id.into(), name: String::new() });
+        }
+        almost_an_hour_passes();
+        ev(call("a"));
+        // One that has stopped, or was never heard of, is not brought back by a call:
+        // tool hooks are async and can arrive after the stop.
+        ev(AgentEvent::SubagentStopped { id: "c".into() });
+        ev(call("c"));
+        ev(call("zzz"));
+        assert_eq!(h.subagent_ids(), ["a", "b"]);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(h.subagent_ids(), ["a"], "b has been silent for the hour");
+        // The agent naming it as running is hearing from it too.
+        almost_an_hour_passes();
+        ev(AgentEvent::BackgroundAgents { ids: vec!["a".into()] });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(h.subagent_ids(), ["a"]);
     }
 
     // The sequence measured from Claude 2.1.322 given two sub-agents to run in the

@@ -459,8 +459,11 @@ or what counts as working. Three files:
   `AgentHandle` keeps the live ids, not a number, so a repeated start is one and a stop
   whose start was missed changes nothing; `AgentStatus::subagents` is the count. A
   turn's end does not clear them (a background sub-agent outlives its turn); Esc or
-  Ctrl+C (`note_interrupt`), a new conversation and the agent exiting do, and one with
-  no stop after `SUBAGENT_MAX_MS` is dropped. Copilot and Codex report none. Live check:
+  Ctrl+C (`note_interrupt`), a new conversation and the agent exiting do, and one
+  not heard from for `SUBAGENT_SILENT_MS` is dropped. Its own tool calls count as hearing
+  from it (the hour ran from its start until 2026-12-28, which dropped working ones); a
+  call never adds one, since the hook is async and can arrive after the stop. Copilot and
+  Codex report none. Live check:
   `cargo test --lib agent_shim::tests::live_claude_reports_a_subagent -- --ignored
   --nocapture` (measured with Claude 2.1.322: start and stop carry the same `agent_id`).
 - **An agent paused on its sub-agents is working (2026-11-10).** A Claude given long
